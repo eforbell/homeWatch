@@ -60,6 +60,18 @@ test('the sender reports every send with its time, replies with an RTT, and tick
   assert.ok(lines.some((l) => l.k === 'tick'));
 });
 
+test('two targets on one address never take each other\'s replies', { skip }, async () => {
+  const { lines } = await runSender(['--target', 'a=127.0.0.1', '--target', 'b=127.0.0.1',
+    '--interval', '0.25', '--stagger', '0.1', '--horizon', '5'], 1300);
+  for (const label of ['a', 'b']) {
+    const sent = new Set(lines.filter((l) => l.k === 'send' && l.target === label).map((l) => l.seq));
+    const replies = lines.filter((l) => l.k === 'reply' && l.target === label);
+    assert.ok(replies.length >= sent.size - 1, `${label} gets its own replies`);
+    assert.ok(replies.every((r) => !r.dup && sent.has(r.seq)), `${label}: no duplicates, no foreign sequences`);
+    assert.equal(new Set(replies.map((r) => r.seq)).size, replies.length);
+  }
+});
+
 test('through the probe: loopback sends finish on time, unanswered ones are lost after the horizon', { skip }, async () => {
   const records = [];
   const probe = createPingProbe({
@@ -70,7 +82,7 @@ test('through the probe: loopback sends finish on time, unanswered ones are lost
   probe.start();
   await new Promise((resolve) => setTimeout(resolve, 3200));
   assert.equal(probe.health().alive, true);
-  probe.stop();
+  await probe.stop();
   const finals = (label, outcome) => records.filter((r) => r.type === 'final' && r.target === label && r.outcome === outcome);
   assert.ok(finals('lo', 'on_time').length >= 4);
   assert.ok(finals('void', 'lost').length >= 2, 'lost after the 1 s horizon');

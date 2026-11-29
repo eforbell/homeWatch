@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const { execFileSync } = require('child_process');
 
 const { createPingProbe } = require('./lib/ping-probe');
@@ -89,19 +90,33 @@ function createServer({ probe }) {
   });
 }
 
-function listen(server, target, onListening) {
+// Resolves true if something accepts connections on the socket path: a live instance owns it.
+function socketInUse(socketPath) {
+  return new Promise((resolve) => {
+    const conn = net.connect(socketPath);
+    conn.once('connect', () => { conn.destroy(); resolve(true); });
+    conn.once('error', () => resolve(false));
+  });
+}
+
+// A socket left by a previous run is replaced; one a running instance still answers on is not, so a second
+// instance can't cut the first off. Any other file at the path is an error.
+async function listen(server, target, onListening) {
   if (!target.socket) return server.listen(target.port, target.host, onListening);
-  let stale = null;
-  try { stale = fs.lstatSync(target.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (stale && !stale.isSocket()) throw new Error(`${target.socket} exists and is not a socket`);
-  if (stale) fs.unlinkSync(target.socket);
+  let existing = null;
+  try { existing = fs.lstatSync(target.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (existing && !existing.isSocket()) throw new Error(`${target.socket} exists and is not a socket`);
+  if (existing) {
+    if (await socketInUse(target.socket)) throw new Error(`${target.socket} is in use by another running instance`);
+    fs.unlinkSync(target.socket);
+  }
   return server.listen(target.socket, () => {
     fs.chmodSync(target.socket, 0o660);
     onListening();
   });
 }
 
-function main() {
+async function main() {
   loadEnvFile();
   const targets = probeTargets();
   const probe = createPingProbe({ targets, python: process.env.PYTHON || 'python3' });
@@ -109,24 +124,34 @@ function main() {
     if (rec.type === 'sender' || rec.type === 'unmeasured') console.log(`[home-watch] ${JSON.stringify(rec)}`);
     else if (process.env.HOME_WATCH_LOG_RECORDS === '1') console.log(JSON.stringify(rec));
   });
-  probe.start();
 
   const server = createServer({ probe });
   const target = listenTarget();
-  listen(server, target, () => {
+  await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
     console.log(`[home-watch] listening on ${where}; probing ${targets.map((t) => t.label).join(', ')}`);
   });
+  probe.start();
 
-  const shutdown = () => {
-    probe.stop();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+  // Waits for the sender to exit (SIGKILL after its grace period) before the process does, so a stuck
+  // sender is never left behind. The outer timer is a last resort beyond that grace.
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    setTimeout(() => process.exit(1), 10000).unref();
+    await Promise.all([probe.stop(), new Promise((resolve) => server.close(resolve))]);
+    process.exit(0);
   };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`[home-watch] ${error.message}`);
+    process.exit(1);
+  });
+}
 
-module.exports = { createServer, listenTarget, parseDefaultGateway, probeTargets };
+module.exports = { createServer, listen, listenTarget, parseDefaultGateway, probeTargets };

@@ -6,7 +6,11 @@ const { EventEmitter } = require('events');
 const { PassThrough } = require('stream');
 
 const { createPingProbe } = require('../lib/ping-probe');
-const { createServer, listenTarget, parseDefaultGateway, probeTargets } = require('../server');
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const { createServer, listen, listenTarget, parseDefaultGateway, probeTargets } = require('../server');
 
 // A scripted stand-in for the Python sender: tests write its stdout lines and decide when it exits.
 function fakeChild() {
@@ -17,10 +21,14 @@ function fakeChild() {
   child.signalCode = null;
   child.signals = [];
   child.kill = (signal) => { child.signals.push(signal); return true; };
+  // 'exit', then 'close' once stdio has drained, as Node does.
   child.exit = (code, signal = null) => {
     child.exitCode = code;
     child.signalCode = signal;
     child.emit('exit', code, signal);
+    child.stdout.end();
+    child.stderr.end();
+    child.emit('close', code, signal);
   };
   return child;
 }
@@ -157,6 +165,7 @@ test('a sender exit abandons outstanding sends as unmeasured, backs off, and rec
   await feed(first, start(1000, 7), send('1.1.1.1', 1, 1001, 51), send('1.1.1.1', 2, 1002, 52),
     reply('1.1.1.1', 1, 1001.02, 51.02, 20), tick(1003, 53));
   first.exit(1);
+  await feed(first);
   assert.deepEqual(h.of('final').map((f) => [f.seq, f.outcome]), [[1, 'on_time'], [2, 'unmeasured']]);
   assert.equal(h.probe.health().alive, false);
   assert.deepEqual(h.timeouts().map((t) => t.ms), [1000]);
@@ -169,6 +178,7 @@ test('a sender exit abandons outstanding sends as unmeasured, backs off, and rec
   assert.equal(h.of('session')[1].session, '8');
 
   second.exit(1);
+  await feed(second);
   assert.deepEqual(h.timeouts().map((t) => t.ms), [2000], 'the back-off doubles');
 });
 
@@ -183,7 +193,53 @@ test('the back-off resets after a sender has run for a minute', async () => {
   await feed(h.child(), start(), tick(1001, 51));
   h.clock.now = 125000;
   h.child().exit(1);
+  await feed(h.child());
   assert.deepEqual(h.timeouts().map((t) => t.ms), [1000]);
+});
+
+test('lines a sender wrote before exiting are still read: its last reply is not thrown away', async () => {
+  const h = harness();
+  h.probe.start();
+  const c = h.child();
+  await feed(c, start(), send('1.1.1.1', 1, 1001, 51));
+  c.stdout.write(`${JSON.stringify(reply('1.1.1.1', 1, 1001.02, 51.02, 20))}\n`);
+  c.exitCode = 0;
+  c.emit('exit', 0, null);
+  await feed(c);
+  c.stdout.end();
+  c.emit('close', 0, null);
+  assert.deepEqual(h.of('final').map((f) => f.outcome), ['on_time']);
+});
+
+test('a reply past the horizon on the sender clock is a stray; the send is lost at the next tick', async () => {
+  const h = harness();
+  h.probe.start();
+  await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51), reply('1.1.1.1', 1, 1091.4, 141.4, 90400));
+  assert.equal(h.of('final').length, 0);
+  assert.equal(h.probe.stats().strays, 1);
+  await feed(h.child(), tick(1092, 142));
+  assert.deepEqual(h.of('final').map((f) => f.outcome), ['lost']);
+});
+
+test('skipped send slots become unmeasured time for that target', async () => {
+  const h = harness();
+  h.probe.start();
+  await feed(h.child(), start(), { k: 'skip', target: '1.1.1.1', missed: 4, from_wall: 1010, to_wall: 1014.2 });
+  assert.deepEqual(h.of('unmeasured'), [{ type: 'unmeasured', target: '1.1.1.1', from: 1010, to: 1014.2, reason: 'sender_skipped' }]);
+});
+
+test('a wall clock that moves against the monotonic clock is a clock jump, during a run or across a restart', async () => {
+  const h = harness();
+  h.probe.start();
+  const c = h.child();
+  await feed(c, start(1000), tick(1001, 51), tick(1002, 52), tick(1010, 53));
+  assert.deepEqual(h.of('clock_jump').map((j) => [j.reason, j.deltaS]), [['during_run', 7]]);
+  c.exit(1);
+  await feed(c);
+  h.fireTimeout(1000);
+  await feed(h.child(), start(900, 9));
+  assert.deepEqual(h.of('clock_jump').map((j) => j.reason), ['during_run', 'across_restart']);
+  assert.equal(h.of('unmeasured').length, 0, 'a gap whose end precedes its start is not recorded');
 });
 
 test('a silent sender is a stall: it is killed, its sends abandoned, and it is restarted', async () => {
@@ -200,21 +256,51 @@ test('a silent sender is a stall: it is killed, its sends abandoned, and it is r
   assert.deepEqual(first.signals, ['SIGTERM']);
   assert.deepEqual(h.of('final').map((f) => f.outcome), ['unmeasured']);
   assert.deepEqual(h.timeouts().map((t) => t.ms).sort((a, b) => a - b), [1000, 2000], 'restart back-off and SIGKILL grace');
+  h.fireTimeout(1000);
+  assert.equal(h.children.length, 1, 'no new sender while the old one is still alive');
   h.fireTimeout(2000);
   assert.deepEqual(first.signals, ['SIGTERM', 'SIGKILL']);
+  await feed(first, send('1.1.1.1', 2, 1002, 52));
+  assert.equal(h.of('sent').length, 1, 'an abandoned sender\'s lines are ignored');
   first.exit(null, 'SIGKILL');
   assert.equal(h.of('sender').filter((r) => r.event === 'exit').length, 0, 'an abandoned sender exiting is not news');
+  assert.equal(h.children.length, 2, 'the replacement starts once the old one has exited');
 });
 
-test('stopping abandons outstanding sends and never restarts', async () => {
+test('stopping abandons outstanding sends, resolves once the sender exits, and never restarts', async () => {
   const h = harness();
   h.probe.start();
   await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51));
-  h.probe.stop();
+  let resolved = false;
+  const stopped = h.probe.stop().then(() => { resolved = true; });
   assert.deepEqual(h.of('final').map((f) => f.outcome), ['unmeasured']);
   assert.deepEqual(h.child().signals, ['SIGTERM']);
+  await feed(h.child());
+  assert.equal(resolved, false, 'still waiting for the sender to exit');
   h.child().exit(0);
+  await stopped;
   assert.equal(h.timeouts().filter((t) => t.ms === 1000).length, 0);
+  assert.equal(h.children.length, 1);
+});
+
+test('a listener that stops the probe mid-tick still gets exactly one final per send', async () => {
+  const h = harness();
+  h.probe.on('record', (r) => { if (r.type === 'final' && r.outcome === 'lost') h.probe.stop(); });
+  h.probe.start();
+  await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51), send('8.8.8.8', 1, 1001.2, 51.2), tick(1100, 150));
+  const finals = h.of('final');
+  assert.deepEqual(finals.map((f) => [f.target, f.outcome]), [['1.1.1.1', 'lost'], ['8.8.8.8', 'unmeasured']]);
+  assert.ok(finals.every((f) => f.session === '7'));
+});
+
+test('a listener that stops the probe on a send leaves nothing outstanding', async () => {
+  const h = harness();
+  h.probe.on('record', (r) => { if (r.type === 'sent') h.probe.stop(); });
+  h.probe.start();
+  await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51), send('1.1.1.1', 2, 1002, 52));
+  assert.deepEqual(h.of('final').map((f) => [f.seq, f.outcome]), [[1, 'unmeasured']]);
+  assert.equal(h.of('sent').length, 1, 'lines after the stop are ignored');
+  assert.equal(h.probe.outstanding().length, 0);
 });
 
 test('health is alive only with a running, talking sender; sample age counts from the last send or reply', async () => {
@@ -225,6 +311,23 @@ test('health is alive only with a running, talking sender; sample age counts fro
   h.clock.now = 2500;
   await feed(h.child(), tick(1003, 53));
   assert.deepEqual(h.probe.health(), { alive: true, lastSampleAgeS: 2.5 });
+});
+
+test('health follows ticks only: other lines and stray replies keep neither liveness nor sample age fresh', async () => {
+  const h = harness();
+  h.probe.start();
+  await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51));
+  h.clock.now = 4000;
+  await feed(h.child(), { k: 'stray', target: '1.1.1.1', wall: 1005, mono: 55 }, reply('9.9.9.9', 5, 1005, 55, 3));
+  assert.deepEqual(h.probe.health(), { alive: false, lastSampleAgeS: 4 });
+});
+
+test('a failed send still counts as a sample: the collector is working during an outage', async () => {
+  const h = harness();
+  h.probe.start();
+  h.clock.now = 1500;
+  await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51, { ok: false, errno: 'ENETUNREACH' }), tick(1002, 52));
+  assert.deepEqual(h.probe.health(), { alive: true, lastSampleAgeS: 0 });
 });
 
 test('the default gateway is read from Linux ip route or macOS route output', () => {
@@ -271,5 +374,21 @@ test('/api/health is minimal: 200 while the collector runs, 503 when it does not
     assert.equal(res.status, 404);
   } finally {
     server.close();
+  }
+});
+
+test('a socket a running instance still answers on is never taken over; a non-socket file is an error', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  const socket = path.join(dir, 'app.sock');
+  const first = net.createServer().listen(socket);
+  await new Promise((resolve) => first.once('listening', resolve));
+  try {
+    await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { socket }, () => {}), /in use by another running instance/);
+    const file = path.join(dir, 'file.sock');
+    fs.writeFileSync(file, '');
+    await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { socket: file }, () => {}), /not a socket/);
+  } finally {
+    first.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

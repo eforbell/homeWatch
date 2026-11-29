@@ -9,12 +9,17 @@ Lines on stdout (docs/plan-phase-1.md, "The sender"):
   {"k":"start", "session", "wall", "mono", "targets":[{"label","address"}]}
   {"k":"send",  "target", "seq", "wall", "mono", "ok":true}        or "ok":false with "errno"
   {"k":"reply", "target", "seq", "wall", "mono", "rtt_ms"}          plus "dup":true for a repeat reply
-  {"k":"stray", "target", "wall", "mono"}                           a reply with no matching outstanding send
+  {"k":"stray", "target", "wall", "mono"}                           a reply with no matching outstanding send,
+                                                                    including one arriving after the horizon
+  {"k":"skip",  "target", "from_wall", "to_wall", "missed"}         send slots skipped after a pause
   {"k":"recv_error", "target", "errno", "wall", "mono"}
   {"k":"tick",  "wall", "mono"}                                     every second, whatever else happened
 
 wall is epoch seconds and mono is CLOCK_MONOTONIC seconds, both taken in this process. rtt_ms is the
 reply's monotonic arrival minus the send's monotonic time.
+
+A tick is a watermark: every reply that arrived before its mono has already been reported, and every send
+older than the horizon at that mono has been dropped, so a later reply to it is a stray.
 """
 
 import argparse
@@ -31,9 +36,11 @@ import time
 ECHO_REQUEST = 8
 ECHO_REPLY = 0
 MAGIC = b"HW"
-# Payload: magic, session nonce, full 32-bit sequence. The reply echoes it, so a reply is matched to its send
-# exactly, and replies meant for an earlier sender process (another session) are never mistaken for ours.
-PAYLOAD = struct.Struct("!2sII")
+# Payload: magic, session nonce, target index, full 32-bit sequence. The reply echoes it, so a reply is matched
+# to its send exactly. Replies meant for an earlier sender process (another session), or for another target
+# (macOS can deliver one reply to every datagram ICMP socket), are never mistaken for ours.
+PAYLOAD = struct.Struct("!2sIHI")
+RECEIVE_BATCH = 64  # replies read per socket per pass, so a flood can't starve sends and ticks
 
 
 def checksum(data):
@@ -45,8 +52,8 @@ def checksum(data):
     return ~total & 0xFFFF
 
 
-def echo_request(ident, seq, session):
-    payload = PAYLOAD.pack(MAGIC, session, seq & 0xFFFFFFFF)
+def echo_request(ident, seq, session, index):
+    payload = PAYLOAD.pack(MAGIC, session, index, seq & 0xFFFFFFFF)
     wire_seq = seq & 0xFFFF
     header = struct.pack("!BBHHH", ECHO_REQUEST, 0, 0, ident, wire_seq)
     return struct.pack("!BBHHH", ECHO_REQUEST, 0, checksum(header + payload), ident, wire_seq) + payload
@@ -85,8 +92,9 @@ def parse_target(value):
 
 
 class Target:
-    def __init__(self, label, address, session):
+    def __init__(self, label, address, session, index):
         self.label = label
+        self.index = index
         self.address = address
         self.session = session
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
@@ -108,7 +116,7 @@ class Target:
     def send(self):
         self.seq += 1
         seq = self.seq
-        packet = echo_request(self.ident, seq, self.session)
+        packet = echo_request(self.ident, seq, self.session, self.index)
         wall, mono = time.time(), time.monotonic()
         try:
             self.sock.sendto(packet, (self.address, 0))
@@ -119,8 +127,8 @@ class Target:
         self.outstanding[seq] = mono
         emit({"k": "send", "target": self.label, "seq": seq, "wall": wall, "mono": mono, "ok": True})
 
-    def receive(self):
-        while True:
+    def receive(self, horizon):
+        for _ in range(RECEIVE_BATCH):
             try:
                 data, source = self.sock.recvfrom(2048)
             except BlockingIOError:
@@ -135,13 +143,17 @@ class Target:
             parsed = parse_reply(data)
             if parsed is None:
                 continue
-            kind, ident, _wire_seq, payload = parsed
+            kind, ident, wire_seq, payload = parsed
             if kind != ECHO_REPLY or ident not in self.accepted_idents() or len(payload) < PAYLOAD.size:
                 continue
-            magic, session, seq = PAYLOAD.unpack(payload[:PAYLOAD.size])
-            if magic != MAGIC or session != self.session:
+            magic, session, index, seq = PAYLOAD.unpack(payload[:PAYLOAD.size])
+            if magic != MAGIC or session != self.session or index != self.index or wire_seq != seq & 0xFFFF:
                 continue
-            if seq in self.outstanding:
+            if seq in self.outstanding and mono - self.outstanding[seq] > horizon:
+                # Past the horizon on the unrounded clock: the send is lost, whatever tick comes next.
+                del self.outstanding[seq]
+                emit({"k": "stray", "target": self.label, "wall": wall, "mono": mono})
+            elif seq in self.outstanding:
                 sent = self.outstanding.pop(seq)
                 self.replied[seq] = mono
                 emit({"k": "reply", "target": self.label, "seq": seq, "wall": wall, "mono": mono,
@@ -177,7 +189,7 @@ def main(argv=None):
 
     session = int.from_bytes(os.urandom(4), "big")
     try:
-        targets = [Target(label, address, session) for label, address in args.target]
+        targets = [Target(label, address, session, i) for i, (label, address) in enumerate(args.target)]
     except OSError as error:
         # EACCES/EPERM: ping_group_range doesn't cover this process's group.
         sys.stderr.write("icmp-sender: cannot open an ICMP socket: %s\n" % error)
@@ -193,27 +205,40 @@ def main(argv=None):
     next_tick = start + 1.0
     by_socket = {t.sock: t for t in targets}
 
+    def drain():
+        readable, _, _ = select.select(list(by_socket), [], [], 0)
+        for sock in readable:
+            by_socket[sock].receive(args.horizon)
+
     while True:
         now = time.monotonic()
         for i, target in enumerate(targets):
             if now >= next_send[i]:
                 target.send()
                 next_send[i] += args.interval
-                # Suspended or starved past a whole interval: skip ahead instead of bursting the missed sends.
-                # Skipped sends were never sent, so they use no sequence numbers.
+                # Suspended or starved past a whole interval: skip to this target's next slot on its own phase,
+                # so targets keep their stagger. Skipped slots were never sent and use no sequence numbers;
+                # they are reported, so the collector can mark that time unmeasured for this target.
                 if next_send[i] <= now:
-                    next_send[i] = now + args.interval
+                    missed = int((now - next_send[i]) // args.interval) + 1
+                    wall_now = time.time()
+                    emit({"k": "skip", "target": target.label, "missed": missed,
+                          "from_wall": wall_now - (now - next_send[i]), "to_wall": wall_now})
+                    next_send[i] += missed * args.interval
         if now >= next_tick:
-            emit({"k": "tick", "wall": time.time(), "mono": now})
+            # Report every reply that has already arrived before declaring this tick's watermark.
+            drain()
+            tick_mono = time.monotonic()
             for target in targets:
-                target.expire(now, args.horizon)
+                target.expire(tick_mono, args.horizon)
+            emit({"k": "tick", "wall": time.time(), "mono": tick_mono})
             next_tick += 1.0
-            if next_tick <= now:
-                next_tick = now + 1.0
+            if next_tick <= tick_mono:
+                next_tick = tick_mono + 1.0
         timeout = max(0.0, min(min(next_send), next_tick) - time.monotonic())
         readable, _, _ = select.select(list(by_socket), [], [], timeout)
         for sock in readable:
-            by_socket[sock].receive()
+            by_socket[sock].receive(args.horizon)
 
 
 if __name__ == "__main__":
