@@ -84,8 +84,12 @@ router's own table, which we can't read. Instead, Home Watch finds it from the o
   `tracepath` is installed on the home server and needs no privileges.
 - It runs at start, every hour, after every incident closes, and when the default route changes. A different
   answer is recorded as an event, "observed first hop changed." That says only what was seen, not why.
+- **When rediscovery fails** (TTL 2 silent this hour), the previously validated hop is kept for up to 24 h, provided
+  it keeps answering pings and the default route hasn't changed. After that, or on a route change, it becomes
+  undiscovered.
 - **Override:** in Settings, an administrator can pin the first hop to an address. Pinning is validated: the address
-  must have answered at TTL 2 at least once.
+  must have answered at TTL 2 at least once on the current default route. A route change suspends the pin until
+  it validates again.
 - This was checked by hand. The first hop is an ISP address that answers ordinary pings directly, in about
   12–20 ms. The address itself stays out of this repo.
 
@@ -95,13 +99,24 @@ App services run with `NoNewPrivileges=yes`, which ignores `ping`'s file capabil
 unprivileged ICMP sockets, which `net.ipv4.ping_group_range` allows. On the home server that range is
 `0 2147483647` (every group). `setpriv --no-new-privs ping -n -D -O 1.1.1.1` was tested there by hand and works.
 
-That hand test isn't enough. PR 7 also proves it **inside the generated systemd unit, as the app's own user**, with
+That hand test isn't enough. PR 10 also proves it **inside the generated systemd unit, as the app's own user**, with
 a ping to the LAN gateway, which works offline. Home Base preflight checks the range covers the app's group.
 
 ## Reading pings: one outcome per packet sent
 
 One long-running child per ping target: `ping -n -D -O -i 1 <target>`, as in `ping-tail.sh`.
 
+- **The ledger is ping's sequence space.** ping prints nothing when a send succeeds. Instead, every transmitted
+  sequence number later shows up once, either as a reply or as `-O`'s "no answer yet." So:
+  - **Seeing sequence N means every lower sequence in the session was attempted.** A sequence that never shows up
+    in either form is **unmeasured**. If ping printed a send error without a sequence at that moment (for
+    example `sendmsg: Network is unreachable`), it is an **error** instead.
+  - **Send times.** A reply gives its send time as `-D`'s arrival time minus the RTT. A "no answer yet" gives it as
+    the line's own `-D` time minus one interval. Both are checked against the Node process's monotonic receipt time.
+    The nominal "session start + sequence × interval" is used only to order lines, never as a time.
+  - **Raw records are written twice:** an `outstanding` record when a packet goes unanswered, then a `final` record.
+    After a crash or restart, any `outstanding` with no `final` becomes **unmeasured**. Its reply can no longer be
+    seen, so the packet is never counted as lost. Open minutes are rebuilt from these raw records on start.
 - **Every packet sent gets exactly one final outcome:**
   - **on time:** a reply within the late threshold (default 2 s);
   - **late:** a reply after that, up to the finalization horizon;
@@ -115,13 +130,12 @@ One long-running child per ping target: `ping -n -D -O -i 1 <target>`, as in `pi
 - **Keys.** Each packet is keyed by target, child session (a new id each time ping starts) and **extended sequence**.
   ping's `icmp_seq` is 16 bits and wraps after about 18 h at 1 Hz, so each wrap adds 65,536. Duplicate replies
   (`DUP!`) are counted but never change an outcome.
-- **Times.** The send time is the session start plus the sequence × interval, checked against `-D`'s arrival time
-  minus the RTT. Deadlines (outstanding, horizon) use the Node process's monotonic clock. A wall-clock jump of more
+- **Clocks.** Deadlines (outstanding, horizon) use the Node process's monotonic clock. A wall-clock jump of more
   than 2 s is recorded as an event.
 - **The child stops or stalls.** When a child exits, or prints nothing for 3 s, it is restarted with back-off.
   That time is **unmeasured**, never an outage. This follows the report script's rule: no outage is inferred where
   nothing was measured.
-- **The whole service restarts.** A heartbeat is written to `data/` every 10 s. On start, the time since the last
+- **The whole service restarts.** A heartbeat is written to `live/` every 10 s. On start, the time since the last
   heartbeat is recorded as an unmeasured gap.
 
 ## Where does it break?
@@ -131,8 +145,14 @@ One long-running child per ping target: `ping -n -D -O -i 1 <target>`, as in `pi
 Every probe has a state for every second:
 
 - **ok**
-- **impaired:** the packet sent that second is lost, late, an error, or still outstanding past the late threshold.
-  For DNS and Web, the latest attempt failed.
+- **impaired:** either of two things, for ping probes:
+  - the packet sent that second is lost, late, an error, or still outstanding past the late threshold;
+  - the second falls inside a **reply silence**: a stretch with no reply arriving from that target for at least the
+    late threshold (2 s).
+
+  The second check matches the report script's measure: the gap between replies arriving. A 5.7 s silence holding
+  only three late sends still counts as 5.7 s impaired. For DNS and Web, a second is impaired when the latest
+  attempt failed.
 - **slow:** on time, but over the probe's slow threshold. Defaults: 50 ms for the LAN gateway, 500 ms beyond it.
 - **unknown:** no fresh observation. Causes:
   - an unmeasured gap;
@@ -146,19 +166,45 @@ Every probe has a state for every second:
 1. An **interval** starts at the first second where the quorum below is impaired, and ends at the last such second.
    Using the exact second (not 10-second windows) means a 5-second gap is never missed, and two isolated misses in
    different seconds don't add up to a failure.
-   - **Internet quorum:** at least 2 of the internet targets with a known state, provided 2 or more are known. If
-     only 1 is known, as when replaying the old single-target logs, that 1 decides, and the incident is marked
-     "single target".
+   - **Internet quorum:** at least 2 internet targets impaired in the same second, out of the 2 or more with a known
+     state. With fewer than 2 known, the quorum is **unknown**, never "one provider." The only exception is
+     **replay mode**, used for the old single-target logs, where the 1 target decides and incidents are marked
+     "single target." It is a flag on the replay tool, never on in the service.
    - **Gateway:** the gateway impaired **and** the internet quorum impaired in the same seconds. Gateway loss alone,
      while the internet is fine, is the router answering pings slowly. It is shown on its tile, but it is not an
      incident.
+   - All probes share one tick grid: whole UTC seconds. A DNS or Web result holds its state for the seconds until
+     the next attempt, within its freshness limit.
 2. An **incident** is an interval of at least 5 s (`INCIDENT_MIN_S`, matching the report script's default gap).
-   Intervals separated by less than 30 s of clean, known time (`INCIDENT_MERGE_S`) are merged. The merged incident
-   reports both its wall-clock span and its impaired seconds.
-3. A **slow period** is its own incident type: the internet targets' median RTT over the slow threshold for at least
-   2 minutes. Sustained latency is a problem too, not just loss.
+   Intervals separated by less than 30 s of clean, known time (`INCIDENT_MERGE_S`) are merged. Unknown time
+   between two intervals neither merges nor separates them: they merge only if the **known** clean time between
+   them is under 30 s. The merged incident reports its wall-clock span, its impaired seconds and its unknown seconds.
+3. **Every incident type and its rules:**
+
+   | Type | Opens | Closes |
+   |---|---|---|
+   | Internet (Home network / Beyond the router / Locality undetermined) | Quorum interval ≥ 5 s | 30 s of known clean |
+   | One provider | 1 target impaired ≥ 30 s, the others known and ok | 30 s clean. Listed separately; not counted against the ISP. |
+   | DNS / Router DNS | 2 attempts in a row fail (20 s) | 2 attempts in a row succeed |
+   | Web | 2 attempts in a row fail (60 s) | 2 attempts in a row succeed |
+   | Slow period | Internet targets' median RTT over the slow threshold for 2 min | 2 min under it |
+
+   When an Internet incident is open, DNS and Web failures inside it are folded into it, not opened separately.
 4. **Alerting is not phase 1.** Phase 3's Home Push alert gets its own debounce, so tuning alerts never changes
    what counts as an incident.
+
+### An incident's life: detected, finalized, clipped
+
+Closing an incident on the page and recording it for good happen at different times:
+
+1. **Detected close:** 30 s of known clean time. The page shows the incident as ended.
+2. **Finalized:** once the horizon (90 s) has passed for the last packet inside the incident. Its counts are
+   recomputed from final outcomes. A late reply can turn a "lost" into a "late," but both are impaired, so the
+   interval itself never changes. Only now does the journal record the incident as closed.
+3. **Clipped:** at the incident end + 10 minutes + the horizon, so the clip's 10-minute tail is complete and
+   final. The clip job is written to the journal when the incident is finalized, and it survives restarts.
+   **Retention never deletes raw data that a pending clip job needs.** The clip reader handles raw days in both
+   plain and gzipped form, so day close can gzip a day that a clip still needs.
 
 ### The verdict: where it was measured, and the evidence
 
@@ -169,19 +215,28 @@ the home server:
 |---|---|
 | **Home network** | Gateway and internet quorum impaired together. The home server can't reach past the router at all. |
 | **Beyond the router** | Gateway ok; internet quorum impaired. |
+| **Locality undetermined** | Internet quorum impaired, but the gateway's state is unknown for those seconds. |
 | **One provider** | Exactly 1 of 3 internet targets impaired; the others ok. Not counted against the ISP. |
 | **DNS** | Pings ok, but every resolver fails a lookup. If only the router's resolver fails: **Router DNS**. |
 | **Web** | Pings and DNS ok, but HTTPS fails. The failing step is recorded. |
 | **Slow** | Nothing impaired, but the internet targets are slow. |
 
-A **Beyond the router** incident also gets an **ISP first hop** finding. It is computed only over the incident's
-impaired seconds, and only from known seconds:
+A **Beyond the router** incident also gets an **ISP first hop** finding. It is computed over the incident's
+impaired seconds, and a finding is made only when the evidence covers enough:
 
-- **First hop also silent:** the first hop was impaired in at least 80% of those seconds, **and** answered
-  normally (99% or more) in the 10 minutes before. Points toward our line: the router's WAN side, the modem, the
-  coax, or the ISP's first router.
-- **First hop answering:** the first hop was ok in at least 80% of those seconds. Points past our line.
-- **Undetermined:** anything else, including an unknown first hop or one that was already flaky before.
+- **Coverage rules.** These must all hold, or the finding is **Undetermined**:
+  - The first hop's state is known for at least 90% of the incident's impaired seconds.
+  - It is known for at least 90% of the 10-minute baseline before the incident, at least 540 s.
+  - It is the **same validated hop**, with the same default route, throughout both stretches.
+- **First hop also silent:** the first hop's packets were **lost** (no reply at all, not late) in at least 80% of
+  the impaired seconds, **and** it answered normally (99% or more) in the baseline. Points toward our line: the
+  router's WAN side, the modem, the coax, or the ISP's first router.
+- **First hop also delayed:** its replies came, but late, in at least 80% of the impaired seconds. Points the same
+  way, more weakly.
+- **First hop answering:** it was ok in at least 80% of the impaired seconds. Points past our line.
+- **Undetermined:** anything else, including a first hop that was already flaky in the baseline.
+
+Every finding prints its evidence: "known for 31 of 32 s; baseline 600 of 600 s answered."
 
 The page and reports word this finding as evidence, never as a cause. For example: "The ISP's first router also
 stopped answering for 31 of 32 s; it had answered every ping in the 10 minutes before." Two reasons for caution
@@ -203,7 +258,7 @@ Every incident also records:
 ### Tuning
 
 Every threshold above starts at its default. Administrators change them in a **Settings** section of the page,
-which writes `data/settings.json`.
+which writes `live/settings.json`.
 
 - Changes apply from that moment on. Past incidents are not re-judged.
 - Every incident stores the thresholds it was judged with. A report spanning a change says so.
@@ -212,28 +267,39 @@ which writes `data/settings.json`.
 
 ## Storage
 
-Two directories. Every record carries its node id. All timestamps are stored in UTC, as epoch seconds, and shown in
-the household timezone.
+Three directories, all inside the checkout and git-ignored. Every record carries its node id. All timestamps are
+stored in UTC, as epoch seconds, and shown in the household timezone.
 
 ```
-history/                          backed up (catalog storage.paths)
+raw/                              working set; the source of truth for the last 30 days; not backed up
+  YYYY-MM-DD/<probe>.csv          outstanding + final records per send; closed days gzipped; 30 days
+live/                             written continuously; not backed up
   minutes/YYYY-MM-DD.ndjson.gz    per minute per probe (fields below); 90 days
   hours/YYYY-MM.ndjson.gz         per hour per probe, same fields; forever
   clips/<incident-id>.csv.gz      raw outcomes, all probes, 10 min before to 10 min after an incident; forever
-  incidents.ndjson                journal: open / update / merge / close records under stable ids; forever
+  incidents.ndjson                journal: open / update / merge / finalize / clip-job records, stable ids; forever
   events.ndjson                   first-hop changes, egress IP changes, restarts, gaps, clock jumps; forever
-  notes.json  settings.json
-  heartbeat
-raw/                              not backed up (not in storage.paths; git-ignored)
-  YYYY-MM-DD/<probe>.csv          one final outcome per send; closed days gzipped; 30 days
+  notes.json  settings.json  heartbeat
+history/                          a published snapshot of live/; the only backed-up directory (storage.paths)
+  watermark                       the time the snapshot runs up to
+  …                               the same layout as live/, minus heartbeat
 ```
+
+Home Base takes single simple names in `storage.paths`, so `history` is the only one listed.
 
 ### What a minute or hour stores
 
 Exact counts, plus a mergeable histogram so that long-range percentiles stay honest:
 
-- the counts: sent, on time, late, lost, error, unknown seconds, impaired seconds, slow seconds;
-- `hist`: replies per fixed RTT bucket, sparse. There are 48 log-spaced buckets from 0.1 ms to 90 s.
+- **Per probe:**
+  - the counts: sent, on time, late, lost, error, unmeasured, known seconds, impaired seconds, slow seconds;
+  - the exact `minRtt` and `maxRtt`, since a histogram can't recover the true worst;
+  - `hist`: replies (on time plus late) per fixed RTT bucket, sparse. There are 48 log-spaced buckets with fixed,
+    documented edges from 0.1 ms to the 90 s horizon; the last bucket is open-ended. Percentiles report the bucket's
+    upper edge.
+- **Per bucket, from the classifier:** quorum-impaired seconds, quorum-known seconds, and seconds per verdict.
+  Per-probe counts can't show that two providers failed in the **same** second, so these come straight from the
+  classifier.
 
 Hours and report ranges are built by **adding** minutes, never by averaging percentiles:
 
@@ -241,6 +307,8 @@ Hours and report ranges are built by **adding** minutes, never by averaging perc
   never counted as up or down.
 - **Percentiles** from histograms are labeled "approx." in reports. Exact percentiles appear only for ranges raw
   data still fully covers.
+- **Custom ranges on the hour tier** are rounded outward to whole hours. The report prints the rounded bounds and
+  the actual coverage.
 
 ### Compaction: keep the shape of history, not every quiet second
 
@@ -266,8 +334,8 @@ full detail.**
   4. delete what has aged out of each tier.
 
   A day whose close didn't finish is closed again on the next start.
-- **Clips are cut when an incident closes**, from raw data that's still there. On start, any closed incident
-  without a clip whose raw data still exists gets one.
+- **Clips are cut by their clip jobs** (see "An incident's life"). On start, pending clip jobs whose raw data still
+  exists run; any whose raw data is gone are marked "clip unavailable."
 - **Days and DST.** A day is a household-timezone calendar day: 23, 24 or 25 hours. Hour buckets are UTC hours,
   labeled in the household timezone. The heatmap shows a DST day's repeated hour twice.
 
@@ -275,18 +343,35 @@ full detail.**
 
 - **One writer.** All writes go through one serialized queue in the process: samples, incident journal, notes,
   settings, compaction.
-- **Incidents are journaled.** An incident is recorded when it opens, updated every 30 s while open, and closed.
-  Merges are new journal records, never rewrites. On start, the journal is replayed. An incident left open by a
-  crash is closed at the last heartbeat and marked "closed at restart."
+- **Incidents are journaled.** An incident is recorded when it opens, updated every 30 s while open, finalized, and
+  given a clip job. Merges are new journal records, never rewrites. On start, the journal is replayed. An incident
+  left open by a crash is closed at the last heartbeat and marked "closed at restart."
 - **Readers tolerate a torn last line** in any append-only file, and skip it.
 - **Closed files are immutable.** A gzip or a compaction writes a temp file, `fsync`s it and renames it into place.
   `notes.json` and `settings.json` are written the same way.
-- **Backups.** Home Base archives `history/` live. The design makes that safe enough: closed files never change;
-  an open file can at worst lose its torn last line, which readers skip; the journal replays. A restore test is
-  part of the acceptance checks.
-- **Updates.** `raw/` is unlisted and git-ignored. Home Base updates with `git reset --hard`, which leaves ignored
-  files alone, so raw data survives updates and is removed with the checkout on uninstall. PR 7 confirms this on a
-  test host.
+
+### Backups: a published snapshot
+
+Home Base backs up by running `tar` over each storage path while the app runs. If a file changes during the read,
+`tar` exits non-zero, and Home Base never writes the archive's completion marker. That backup fails cleanly
+instead of saving a torn copy. So the backed-up directory must almost never change:
+
+- **The app never writes `history/` directly.** It writes `live/`. At each publish it copies the changed `live/`
+  files into `history/`, each by temp file plus rename. It then deletes what has aged out, and writes `watermark`
+  last.
+- **Publishes are rare and short:** hourly, after day close, and after a note or settings change. Each takes well
+  under a second, so a backup that collides with one is unlikely. One that does fails cleanly, and the next backup
+  succeeds.
+- **Restore.** Home Base restores `history/` in place, possibly older than `live/` and `raw/`. On start, the app
+  compares watermarks:
+  - If `history/` is newer than `live/` (a real restore), `history/` is copied over `live/`.
+  - Minutes, hours and incidents after the watermark are then **rebuilt by replaying `raw/`**, which still holds the
+    last 30 days, through the same classifier. Rebuilt incidents are marked "rebuilt after restore."
+  - Notes and settings changed after the watermark are lost, the one honest limit, which the page states after a
+    restore.
+- **Updates.** Home Base updates the checkout through git and leaves ignored files alone. All three directories are
+  git-ignored, so they survive updates, and they are removed with the checkout on uninstall. PR 10 confirms this on
+  a test host through Home Base's managed update path.
 
 ## The page
 
@@ -356,14 +441,25 @@ Charts with no data render as a labeled empty frame. Long incident tables pagina
 
 ### What reports contain
 
-- **Never:** tailnet host names, LAN addresses beyond the LAN gateway, or the ISP first hop's address.
-  - Every probe is named by a fixed label: "LAN gateway", "ISP first hop", "1.1.1.1", "DNS via router". The three
-    public resolvers are named by address, since those are their names.
+**One export schema, shared by every CSV kind and the PDF.** `lib/export.js` holds an allowlist of fields. A
+report is built from that allowlist only, never by dumping stored records, so a new stored field can't leak by
+accident.
+
+- **Never exported:** tailnet host names, LAN addresses beyond the LAN gateway, the ISP first hop's address, and
+  free-text error messages. A failure exports only its step (`dns`, `connect`, `tls`, `http`, `send`).
+  - Every probe is named by a fixed label: "LAN gateway", "ISP first hop", "DNS via router", "Web A", "Web B".
+  - An internet target is named by its address only if it is on the built-in list of well-known public resolvers
+    (1.1.1.1, 8.8.8.8, 9.9.9.9). A target configured in `.env` that isn't on that list exports as "Internet
+    target N."
   - A first-hop change appears as "observed first hop changed", without either address.
-- **Off by default, each a checkbox on the report form:**
-  - **egress IP:** the observed address and its changes, because the ISP may want it to match the account;
-  - **notes:** notes are free text and can hold names or account details. Notes are included only when this box is
-    ticked, and the form lists the notes that will go in.
+- **Off by default, each a checkbox on the report form.** On the API, each is on only for exactly `ip=1` or
+  `notes=1`. A missing flag, `0`, `false` or anything else means off.
+  - **Egress IP:** the observed address and its changes, because the ISP may want it to match the account.
+  - **Notes:** free text, which can hold names or account details. The form lists the notes that will go in. A note
+    is the operator's own words, so when included it is exported **verbatim**: the "never" rule covers what the app
+    generates, not what the operator chose to write.
+- Tests make direct requests for every CSV kind and the PDF, with the flags missing, `0`, `false` and `1`. They
+  check that no address outside the allowlist appears in the output.
 - The live page, which only the household can reach, does show the addresses.
 
 ### Report generation doesn't disturb collection
@@ -377,8 +473,13 @@ Charts with no data render as a labeled empty frame. Long incident tables pagina
 
 ### Access modes
 
+The page has one address: the one Home Base publishes the app at (`APP_PUBLIC_URL`, under `/watch/`). nginx serves
+it there and passes requests to the app's Unix socket. There is no separate LAN listener in phase 1. Local and
+tailnet are two ways of deciding **who** is asking at that one address, not two routes.
+
 Home Base installs every app in **local** mode. An administrator can later switch it to **tailnet** mode on Home
-Base's Network page.
+Base's Network page. The catalog says `identity: 'tailnet'` (which offers that switch) only in PR 10, after the
+app implements both modes.
 
 - **Local mode** works like Home Drop:
   - The page and reports are readable by anyone who can reach the host.
@@ -396,9 +497,9 @@ Base's Network page.
 
 This is the app's reason to exist, so it is tested rather than assumed.
 
-- **At home, tailnet mode:** phones already on the tailnet reach the home server directly over the LAN with
-  their cached keys. No coordination server is needed for an existing connection. Acceptance test: unplug the
-  WAN, then open the page from a phone on home Wi-Fi.
+- **At home:** phones already on the tailnet reach the home server directly over the LAN with their cached keys. No
+  coordination server is needed for an existing connection. This is a **release gate**, tested in both access modes:
+  unplug the WAN, then open a fresh page at the published address from a phone on home Wi-Fi.
 - **From away:** reachable only while the home internet works. When it doesn't, nothing at home is reachable,
   which is the expected limit. The page explains what it saw once it is reachable again.
 - **If the offline test fails** in tailnet mode, phase 1 stops and the operator chooses. One choice is an
@@ -421,12 +522,13 @@ This is the app's reason to exist, so it is tested rather than assumed.
 The catalog entry `home-watch` is modeled on Home Drop and Remind Me:
 
 - Node runtime; `listen: 'unix'`; `identity: 'tailnet'`; `preferredPort: 3014`; mounted at `/watch/`.
-- `database: none`; `storage.paths: ['history']`. Home Base takes single simple names only, which is why `raw/`
-  is a separate unlisted directory.
+- `database: none`; `storage.paths: ['history']`, the published snapshot (see Storage). `raw/` and `live/` are
+  unlisted.
 - `api/health` for both liveness and readiness. It is healthy while the collector runs, **whatever the WAN is
   doing**: the monitor must stay up during the outage it measures.
 - `config.env`:
-  - `ADMIN_TOKEN: '{{secret1}}'` and `HOUSEHOLD_TIMEZONE`;
+  - `ADMIN_TOKEN: '{{secret1}}'`, `HOUSEHOLD_TIMEZONE`, and `APP_PUBLIC_URL: '{{externalUrl}}'`. Tailnet mode's
+    same-origin guard needs the last one;
   - retention days and the horizon, preserved across reinstalls.
 - Notes say the host needs `iputils-ping` and `iputils-tracepath`, and a `ping_group_range` that covers the app's
   group.
@@ -440,21 +542,24 @@ These are kept to a few files each. Each PR gets a Codex review.
 | PR | Repo | What |
 |---|---|---|
 | 1 | homeWatch | This plan. |
-| 2 | homeWatch | Scaffold, `.gitignore` (`raw/`, `history/`, `.env`, exports), `lib/ping-probe.js` (spawn, parse, per-send outcomes, horizon, extended sequence, restarts, unmeasured gaps), `api/health`. |
-| 3 | homeWatch | `lib/classify.js`: per-second states, quorum, intervals, incidents, verdicts, the first-hop finding, slow periods, late bursts. |
-| 4 | homeWatch | `lib/store.js`: raw, minutes with histograms, incident journal, heartbeat, the writer queue, torn-line recovery. |
-| 5 | homeWatch | `lib/compact.js`: final minutes, day close, hours, clips, retention, idempotent re-close. |
-| 6 | homeWatch | First-hop discovery and override, DNS and Web probes, egress IP and events. |
-| 7 | homeBase | Catalog entry, preflight, tests, and the host checks: ping inside the generated unit; `raw/` surviving an update. |
-| 8 | homeWatch | The page, `api/status`, `api/history`, local and tailnet access. |
-| 9 | homeWatch | Notes, settings, the CSV reports. |
-| 10 | homeWatch | The PDF report in a worker. |
+| 2 | homeWatch | Scaffold, `.gitignore` (`raw/`, `live/`, `history/`, `.env`, exports), `lib/ping-probe.js` (spawn, parse, the sequence ledger, outstanding and final records, horizon, extended sequence, restarts, unmeasured gaps), `api/health`. |
+| 3 | homeWatch | `lib/classify.js`: per-second states, reply silence, quorum, intervals, every incident type, the incident life, verdicts, the first-hop finding, late bursts. Also the replay tool with its replay-mode flag. |
+| 4 | homeWatch | `lib/store.js`: raw, minutes with histograms and classifier counts, incident journal, clip jobs, heartbeat, the writer queue, torn-line recovery. |
+| 5 | homeWatch | `lib/compact.js` and `lib/publish.js`: final minutes, day close, hours, clips, retention with clip pins, idempotent re-close, the `history/` snapshot, rebuild after restore. |
+| 6 | homeWatch | First-hop discovery, retention of the validated hop, the override, DNS and Web probes, egress IP and events. |
+| 7 | homeWatch | The page, `api/status`, `api/history`, the Unix socket listener, local and tailnet access (sovereignAuth guard). |
+| 8 | homeWatch | Notes, settings, the export schema, the CSV reports. |
+| 9 | homeWatch | The PDF report in a worker. |
+| 10 | homeBase | **Last, once the app implements both access modes:** the catalog entry, preflight, tests, and the host checks. Those are ping inside the generated unit, all three data directories surviving a managed update, and an in-place restore across a day close. |
 
 ## How we'll know it works
 
-- **Replay the recorded day:** every 5-second-or-longer gap the report script found must appear as a
-  single-target, beyond-the-router incident, with the first-hop finding undetermined (the old logs have no first
-  hop). The late-burst observation must fire at 15:01:40–49.
+- **Replay the recorded day, in replay mode, with one oracle per detector:**
+  - **Reply silence:** every gap of 5 s or more that the report script finds, including the 5.7 s gap that holds
+    only three late sends, appears as a single-target, beyond-the-router incident. The first-hop finding is
+    undetermined, since the old logs have no first hop.
+  - **Per-send outcomes:** lost and late counts match an independent count over the log's sequence numbers.
+  - **Late bursts:** the observation fires at 15:01:40–49.
 - **Synthetic fixtures** cover everything the old logs can't:
   - multi-target quorum;
   - gateway loss without internet loss (no incident);
@@ -462,7 +567,14 @@ These are kept to a few files each. Each PR gets a Codex review.
   - a 5-second gap inside one second boundary;
   - two isolated misses (no incident);
   - a slow period;
-  - unknown time (neither failure nor recovery);
+  - unknown time (neither failure nor recovery), and unknown time between two intervals (merge rule);
+  - two internet targets unmeasured while one fails (quorum unknown, not One provider);
+  - the gateway unknown during a quorum (Locality undetermined);
+  - sparse first-hop coverage (Undetermined), and a hop change inside the baseline (Undetermined);
+  - an incident whose last packet settles after its detected close (finalized counts), and an incident ending at
+    23:58 (its clip is complete across midnight and day close);
+  - a crash with packets outstanding (unmeasured, not lost);
+  - DNS, Web and One provider incidents opening and closing at their own cadence;
   - a 55-second reply finalized into the right minute across midnight;
   - sequence wrap;
   - a restart mid-incident;
@@ -477,8 +589,10 @@ These are kept to a few files each. Each PR gets a Codex review.
   `ping-report.py` over the same window.
 - **The WAN unplugged:** the page loads from a phone on home Wi-Fi. The incident it shows matches the unplugged
   time, as Beyond the router with the first hop also silent.
-- **Backup and restore:** take a Home Base backup during a day close, restore it to a test host, and check the
-  history reads back.
+- **Backup and restore, on a test host through Home Base:**
+  - a backup taken during a publish either completes or fails cleanly;
+  - an **in-place** restore of an older backup across a day close leaves notes and settings at the snapshot,
+    rebuilds minutes and incidents after the watermark from raw, and marks them "rebuilt after restore."
 - **In a browser at phone width:**
   - the live page;
   - tapping into an incident;
@@ -535,4 +649,18 @@ These are kept to a few files each. Each PR gets a Codex review.
 | DNS and Web timing ambiguous | Total deadlines, `tries: 1`, IPv4 only, fresh connections, expected status and bounded body, the failing step recorded. |
 | Other disclosure paths | Fixed labels everywhere. Egress IP and notes each off by default across both formats. Fixture address test. `.gitignore`. |
 | Reports could starve collection; CSV formula injection; time zones | One report at a time, PDF in a worker, streamed CSV, a load test, formula prefixing, UTC storage with household-time display, DST rules. |
-| Nested backup paths unsupported | Separate `history/` (backed up) and unlisted `raw/`. `raw/` surviving updates is checked in PR 7. |
+| Nested backup paths unsupported | Separate `history/` (backed up) and unlisted `raw/`. `raw/` surviving updates is checked in PR 10. |
+
+**Codex round 2** asked for changes. It marked four round-1 findings resolved and the rest partly resolved. What
+changed:
+
+| Finding | Change |
+|---|---|
+| ping can't give a per-send ledger; a crash loses outstanding sends | ping's sequence space is the ledger: a sequence never seen is unmeasured. Send times come from `-D` lines, never the nominal schedule. Outstanding and final records go to raw. Outstanding at a crash becomes unmeasured, not lost. Open minutes are rebuilt from raw. |
+| The 5.7 s gap in the real log was missed by the per-send rule; quorum and verdict gaps; incident types without rules | A reply-silence check feeds "impaired," with one replay oracle per detector. Single-target quorum only in replay mode. A Locality undetermined verdict. Unknown-time merge rule. Open and close rules for every incident type. |
+| Incident and day close could publish incomplete data | The incident's life: detected close, then finalized after the horizon, then clipped at end + 10 min + horizon. Clip jobs in the journal. Retention pins raw needed by pending clips. |
+| Home Base backs up and restores live files | `live/` is written continuously. `history/` is a rarely changing published snapshot with a watermark, the only backed-up path. A colliding backup fails cleanly. An in-place restore rebuilds post-watermark data from raw. A test exercises restore across day close. |
+| Sparse first-hop evidence could still yield a finding | 90% coverage required for both the incident and the baseline. Same validated hop and route throughout. Silent (lost) separated from delayed (late). The evidence is printed. Rules for keeping a validated hop and suspending a pin. |
+| The compacted schema couldn't give exact worst RTT, same-second quorum counts, or clean range edges | Exact min and max RTT, known seconds, and classifier-level per-bucket counts. Fixed histogram edges. Hour-tier ranges rounded outward and disclosed. |
+| No deployable origin or LAN route; catalog before the app | One address (`APP_PUBLIC_URL` through nginx and the socket). `APP_PUBLIC_URL: '{{externalUrl}}'` in the catalog. Home Base PR moved last. The unplugged test is a release gate in both modes. |
+| Disclosure needs one contract for both formats | `lib/export.js` allowlist shared by every CSV and the PDF. Unlisted targets are anonymized. No free-text errors. Opt-ins only on exactly `=1`. Direct-request tests. Opted-in notes are exported verbatim. |
