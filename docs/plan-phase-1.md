@@ -325,8 +325,9 @@ stored in UTC, as epoch seconds, and shown in the household timezone.
 ```
 raw/                              working set; the source of truth for the last 30 days; not backed up
   YYYY-MM-DD/<probe>.csv          sent + final records per send; closed days gzipped; 30 days
-  YYYY-MM-DD/_context.ndjson      what replay needs to judge those days: default-route and first-hop changes,
-                                  hop validations, settings changes, sender starts and stops; same retention
+  YYYY-MM-DD/_context.ndjson      what replay needs to judge those days: a start-of-day checkpoint (settings,
+                                  validated hop, default route), then route and first-hop changes, hop
+                                  validations, settings changes, sender starts and stops; same retention
 live/                             written continuously; not backed up
   minutes/YYYY-MM-DD.ndjson.gz    per minute per probe (fields below); 90 days
   hours/YYYY-MM.ndjson.gz         per hour per probe, same fields; forever
@@ -415,36 +416,44 @@ instead of saving a torn copy. So the backed-up directory must almost never chan
 - **The app never writes `history/` directly.** It writes `live/`. A publish never edits a snapshot in place. It
   builds a whole new one, then switches over in one step:
   1. Write an intent record to `live/`: "publishing snap-<id>". `fsync` it.
-  2. Build `history/.staging-<id>/`. Unchanged files are hard links to the previous snapshot's files (immutable,
-     so this is safe and costs no space); changed files are copies. Write `manifest.json`, then `COMPLETE`.
-  3. `fsync` every new file, `manifest.json`, `COMPLETE`, and the staging directory itself.
-  4. Rename the directory to `history/snap-<id>`, which is atomic. `fsync` `history/`.
-  5. Record in `live/` the published id and `history/`'s identity (below). `fsync` it.
-  6. Delete snapshots older than the previous one, then `fsync` `history/` again and record its identity again.
-- **A snapshot is valid only if it has `COMPLETE` and isn't named `.staging-*`.** A publish interrupted at any step
-  leaves the previous snapshot intact. A backup taken then holds the previous snapshot and maybe a half-built
-  staging directory, which restore ignores. A backup taken during the build can fail, but it fails cleanly.
+  2. Build `live/.staging-<id>/`, **outside `history/`**, so nothing in `history/` changes until step 4. Unchanged
+     files are hard links to the previous snapshot's files (immutable, so this is safe and costs no space); changed
+     files are copies. Write `manifest.json`, then `COMPLETE`.
+  3. `fsync` every new file, `manifest.json`, `COMPLETE`, every newly made directory inside the staging tree, and
+     the staging directory itself.
+  4. Rename it to `history/snap-<id>`. Both are in the checkout, on the same filesystem, so this is atomic.
+     `fsync` `history/`.
+  5. Record in `live/` the published id and the new snapshot's fingerprint (below). `fsync` it.
+  6. Delete snapshots older than the previous one, and `fsync` `history/`.
+- **A snapshot is valid only if it has `COMPLETE`.** A publish interrupted at any step leaves the previous snapshot
+  intact. Staging never sits in `history/`, so a backup never contains a half-built one. On start, leftover
+  `live/.staging-*` directories are deleted.
 - **Publishes are rare and short:** hourly, after day close, and after a note or settings change. History is small
   (about 10 MB), and unchanged files are hard links, so a publish takes about a second.
 - **Restore makes the restored snapshot authoritative**, whether it is older or newer than `live/`. Detection
   doesn't compare ages:
-  - **The signal is `history/`'s identity:** its device, inode and **ctime** (the status-change time, to the
-    nanosecond), recorded by step 5 or 6 of each publish.
-    - Home Base's restore deletes `history/` and extracts the backup fresh. That always gives the directory a new
-      ctime. `tar` can restore modification times but can never set a ctime, so the signal holds even when the
-      restored snapshot has the same id as the current one.
-    - On start, a recorded identity that doesn't match the directory means `history/` was replaced from outside: a
-      restore.
-  - **The one exception** is the app's own interrupted publish. If the mismatch is explained by a crash between
-    steps 4 and 5 (the newest snapshot is exactly the intent recorded in step 1), the app records the new identity
-    and carries on.
-  - **A false alarm costs little.** If something else ever touches `history/`'s ctime, the app falls back to its own
-    latest snapshot and rebuilds from raw. Every note and settings change is published at once, so nothing the
-    operator wrote is lost.
+  - **The signal is each snapshot directory's fingerprint:** its inode and its **ctime** (status-change time, to
+    the nanosecond), recorded in step 5 right after the rename. After that the app never touches a published
+    snapshot directory. Hard-linking its files into the next staging tree changes those files' ctimes, not the
+    directory's. So the fingerprint never changes on its own.
+  - **Why it detects a restore:** Home Base's restore deletes `history/` and extracts the backup fresh. Every
+    snapshot directory is re-created with a new ctime, because `tar` can restore modification times but can never set
+    a ctime. A restore is therefore detected even when the restored snapshot has the same id as the current one.
+  - **On start**, the app looks at the newest valid snapshot in `history/`:
+    - Its name and fingerprint match what `live/` recorded: nothing happened, so carry on.
+    - It is the snapshot named by the last intent record, with no fingerprint recorded yet: the app's own publish
+      was interrupted between steps 4 and 5. Record its fingerprint and carry on.
+    - Anything else means `history/` was replaced from outside: a restore.
+  - **A false alarm costs little.** If something else ever re-creates a snapshot directory, the app falls back to
+    that snapshot and rebuilds from raw. Every note and settings change is published at once, so nothing the operator
+    wrote is lost.
   - The app then copies that snapshot over `live/`: notes, settings, incidents, minutes, hours, clips and events.
     Anything in `live/` after the snapshot's watermark is discarded.
   - It **rebuilds everything after the watermark by replaying `raw/`**, which holds the last 30 days. The replay
-    starts from the settings and first hop in the snapshot's manifest. It then applies each day's
+    starts at the later of the watermark and the oldest retained raw day. It is seeded with the settings and first
+    hop in force at that moment: from the snapshot's manifest, or, if the watermark is older than retained raw, from
+    that day's **checkpoint**. Every `_context.ndjson` begins with a checkpoint: the settings, validated hop and
+    default route in force at the day's start. It then applies each day's
     `raw/…/_context.ndjson`: route and hop changes, validations, and settings changes, each at the moment it
     happened. That file lives with raw, so the restore doesn't discard it. Rebuilt incidents are marked "rebuilt
     after restore." When the rebuild finishes, the current settings are the restored snapshot's.
@@ -778,3 +787,10 @@ incident life. What changed:
 | Snapshot id alone couldn't detect a restore | `history/`'s device, inode and ctime are the signal (Home Base's restore deletes and re-extracts; `tar` can't set a ctime). The intent record explains the app's own interrupted publish. A false alarm costs little. |
 | Restore discarded the events replay needs | `raw/…/_context.ndjson` keeps route, hop, validation, settings and sender events beside the raw samples, with the same retention. |
 | Nits | Probe table says ICMP echo. PR 3 says interval states. Startup clip jobs run only when due. |
+
+**Codex round 5** asked for one change. It confirmed reply silence, the publish order and the replay context.
+
+| Finding | Change |
+|---|---|
+| A crash while staging inside `history/` changed its ctime and looked like a restore, discarding a note | Staging moves to `live/.staging-<id>/`, renamed into `history/` in one step. The restore signal is each snapshot directory's inode and ctime, which only a re-extraction changes. The start-up rule: matching fingerprint, the intent's unrecorded snapshot, or a restore. |
+| Nits | `fsync` of nested staging directories. A start-of-day effective-state checkpoint in `_context.ndjson`, so replay from an old snapshot isn't seeded with stale settings. |
