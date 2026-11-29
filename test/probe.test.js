@@ -251,7 +251,7 @@ test('the first tick is checked against the start line', async () => {
   assert.deepEqual(h.of('clock_jump').map((j) => [j.reason, j.deltaS]), [['during_run', 8]]);
 });
 
-test('a wall clock stepping forward across a restart is a jump, not downtime: the gap is what this process measured', async () => {
+test('a wall clock stepping forward across a restart is flagged as a jump, and the whole span stays unmeasured', async () => {
   const h = harness();
   h.probe.start();
   const c = h.child();
@@ -262,7 +262,7 @@ test('a wall clock stepping forward across a restart is a jump, not downtime: th
   h.fireTimeout(1000);
   await feed(h.child(), start(4606, 9));
   assert.deepEqual(h.of('clock_jump').map((j) => [j.reason, j.deltaS]), [['across_restart', 3600]]);
-  assert.deepEqual(h.of('unmeasured').map((u) => [u.from, u.to]), [[1001, 1006]]);
+  assert.deepEqual(h.of('unmeasured').map((u) => [u.from, u.to]), [[1001, 4606]], 'no hole in the timeline');
 });
 
 test('a start requested while the old sender is still exiting spawns once it has', async () => {
@@ -386,6 +386,16 @@ test('targets: the LAN gateway first, then the internet targets labeled by addre
   assert.throws(() => probeTargets({ INTERNET_TARGETS: '' }, () => null), /no ping targets/);
 });
 
+test('a TCP port already in use rejects instead of crashing', async () => {
+  const taken = net.createServer().listen(0, '127.0.0.1');
+  await new Promise((resolve) => taken.once('listening', resolve));
+  try {
+    await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { host: '127.0.0.1', port: taken.address().port }, () => {}), /EADDRINUSE/);
+  } finally {
+    taken.close();
+  }
+});
+
 test('SOVEREIGN_LISTEN must name a socket when set; otherwise loopback TCP on 3014', () => {
   assert.deepEqual(listenTarget({}), { host: '127.0.0.1', port: 3014 });
   assert.deepEqual(listenTarget({ SOVEREIGN_LISTEN: 'unix:/run/sovereign-apps/home-watch/app.sock' }), { socket: '/run/sovereign-apps/home-watch/app.sock' });
@@ -444,7 +454,9 @@ test('a stale socket (nobody listening) is replaced, and the instance lock is re
   try {
     const release = await listen(server, { socket }, () => {});
     assert.equal(fs.readFileSync(`${socket}.lock`, 'utf8').trim(), String(process.pid));
-    await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { socket }, () => {}), /another instance/);
+    // Same pid, so the lock reads as reused; the live socket still refuses the takeover.
+    await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { socket }, () => {}), /in use by another running instance/);
+    fs.writeFileSync(`${socket}.lock`, `${process.pid}\n`);
     release();
     assert.equal(fs.existsSync(`${socket}.lock`), false);
   } finally {
@@ -453,12 +465,15 @@ test('a stale socket (nobody listening) is replaced, and the instance lock is re
   }
 });
 
-test('the instance lock refuses a live owner and replaces a dead one', () => {
+test('the instance lock refuses a live owner, and replaces a dead one or its own reused pid', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
   const lock = path.join(dir, 'app.sock.lock');
   try {
     fs.writeFileSync(lock, `${process.pid}\n`);
     assert.throws(() => acquireLock(lock, 999999), /another instance/);
+    const own = acquireLock(lock, process.pid);
+    assert.equal(fs.readFileSync(lock, 'utf8').trim(), String(process.pid), 'its own pid in the lock is stale (reused)');
+    own();
     fs.writeFileSync(lock, '999999\n');
     const release = acquireLock(lock, 4242);
     assert.equal(fs.readFileSync(lock, 'utf8').trim(), '4242');

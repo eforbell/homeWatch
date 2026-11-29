@@ -209,12 +209,15 @@ def main(argv=None):
     next_tick = start + 1.0
     by_socket = {t.sock: t for t in targets}
 
-    # Before a tick: read every reply already queued, with no batch limit (a socket's receive buffer is finite),
-    # so the watermark never passes a reply that had arrived. Arrival time is when this process reads it, which
-    # the main loop keeps prompt: select wakes as soon as a socket is readable.
-    def drain():
-        for target in targets:
-            target.receive(args.horizon, limit=None)
+    # Before a tick: read the replies already queued, so the watermark doesn't pass one that had arrived. A
+    # reply's arrival time is when this process reads it (the main loop keeps that prompt: select wakes as soon
+    # as a socket is readable). The drain has a time budget, so a flood can't starve ticks; anything left is read
+    # next pass, with its read time as its arrival, which keeps the horizon rule consistent.
+    def drain(budget=0.5):
+        deadline = time.monotonic() + budget
+        pending = list(targets)
+        while pending and time.monotonic() < deadline:
+            pending = [t for t in pending if t.receive(args.horizon)]
 
     while True:
         now = time.monotonic()
@@ -235,12 +238,12 @@ def main(argv=None):
                           "from_wall": wall_now - (now - due), "to_wall": wall_now})
                     next_send[i] += missed * args.interval
         if now >= next_tick:
-            # The watermark's time is fixed first; then every reply already queued is reported before it.
-            tick_mono = time.monotonic()
+            # The watermark's time (both clocks, together) is fixed first; then queued replies are reported before it.
+            tick_mono, tick_wall = time.monotonic(), time.time()
             drain()
             for target in targets:
                 target.expire(tick_mono, args.horizon)
-            emit({"k": "tick", "wall": time.time(), "mono": tick_mono})
+            emit({"k": "tick", "wall": tick_wall, "mono": tick_mono})
             next_tick += 1.0
             if next_tick <= tick_mono:
                 next_tick = tick_mono + 1.0

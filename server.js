@@ -96,7 +96,11 @@ function socketState(socketPath) {
   return new Promise((resolve, reject) => {
     const conn = net.connect(socketPath);
     conn.once('connect', () => { conn.destroy(); resolve('live'); });
-    conn.once('error', (error) => (error.code === 'ECONNREFUSED' ? resolve('stale') : reject(error)));
+    conn.once('error', (error) => {
+      if (error.code === 'ECONNREFUSED') resolve('stale');
+      else if (error.code === 'ENOENT') resolve('absent');
+      else reject(error);
+    });
   });
 }
 
@@ -105,11 +109,12 @@ function pidAlive(pid) {
 }
 
 // One instance per socket: `<socket>.lock` holds the owner's pid, created exclusively. A lock whose pid is no
-// longer running is stale and replaced. (Two instances finding the same stale lock in the same instant could
+// longer running, or is this process's own pid (reused after a crash, as in a fresh PID namespace), is stale
+// and replaced. (Two instances finding the same stale lock in the same instant could
 // still race; Home Base runs one systemd service, so that needs a person starting two by hand at once.)
 // Returns a release function.
 function acquireLock(lockPath, pid = process.pid) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600);
       fs.writeSync(fd, `${pid}\n`);
@@ -120,9 +125,15 @@ function acquireLock(lockPath, pid = process.pid) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
     }
-    const owner = Number(fs.readFileSync(lockPath, 'utf8').trim());
-    if (Number.isInteger(owner) && owner > 0 && pidAlive(owner)) throw new Error(`${lockPath}: another instance (pid ${owner}) is running`);
-    fs.unlinkSync(lockPath);
+    let owner;
+    try { owner = Number(fs.readFileSync(lockPath, 'utf8').trim()); } catch (error) {
+      if (error.code === 'ENOENT') continue; // released in between: try again
+      throw error;
+    }
+    if (Number.isInteger(owner) && owner > 0 && owner !== pid && pidAlive(owner)) {
+      throw new Error(`${lockPath}: another instance (pid ${owner}) is running`);
+    }
+    try { fs.unlinkSync(lockPath); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   throw new Error(`${lockPath}: could not take the instance lock`);
 }
@@ -131,7 +142,10 @@ function acquireLock(lockPath, pid = process.pid) {
 // listens. Resolves to a release function for the lock.
 async function listen(server, target, onListening) {
   if (!target.socket) {
-    server.listen(target.port, target.host, onListening);
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(target.port, target.host, () => { server.off('error', reject); onListening(); resolve(); });
+    });
     return () => {};
   }
   const release = acquireLock(`${target.socket}.lock`);
@@ -147,7 +161,13 @@ async function listen(server, target, onListening) {
       server.once('error', reject);
       server.listen(target.socket, () => {
         server.off('error', reject);
-        fs.chmodSync(target.socket, 0o660);
+        try {
+          fs.chmodSync(target.socket, 0o660);
+        } catch (error) {
+          server.close();
+          reject(error);
+          return;
+        }
         onListening();
         resolve();
       });
