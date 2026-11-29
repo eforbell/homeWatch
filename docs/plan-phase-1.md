@@ -100,7 +100,8 @@ router's own table, which we can't read. Instead, Home Watch finds it from the o
 
 App services run with `NoNewPrivileges=yes`. The kernel's unprivileged ICMP sockets need no capability; they only
 need `net.ipv4.ping_group_range` to cover the app's group. On the home server that range is `0 2147483647` (every
-group). `setpriv --no-new-privs ping -n -D -O 1.1.1.1` was tested there by hand and works.
+group). A 30-line stdlib Python echo test over such a socket, run under `setpriv --no-new-privs python3 -I`, was
+tested there by hand. It got replies from the LAN gateway (under 1 ms) and from 1.1.1.1 (22–33 ms).
 
 That hand test isn't enough. PR 10 also proves it **inside the generated systemd unit, as the app's own user**,
 with a probe to the LAN gateway, which works offline. Home Base preflight checks that the range covers the app's
