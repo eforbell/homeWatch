@@ -285,19 +285,20 @@ Every incident also records:
 ### The household answer: "Is the internet down?"
 
 The incidents above are the evidence. The household needs one plain answer, worked out from them every 2 s. Every
-status says only what its evidence shows. **The first row whose evidence holds wins:**
+status says only what its evidence shows, and **that evidence must be fresh now**. An open incident whose
+supporting probes have gone unknown doesn't qualify for its row. **The first row whose evidence holds wins:**
 
 | Status | Evidence needed | What the page says (examples) |
 |---|---|---|
-| **Home network problem** | An open Home network incident | "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." |
-| **Down** | An open Internet incident, with the quorum's targets **silent**: lost, no replies at all, for the last 5 s | Beyond the router: "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." Locality undetermined: "The internet is down. It seems to have started at 3:42 pm. Home Watch can't tell yet whether it's our network or past it." |
-| **Websites not loading** | An open DNS, Router DNS or Web incident | DNS: "Connected, but looking up website names is failing, so most websites won't load. Started at 3:42 pm." Router DNS: "Connected, but the router's name lookups are failing. Devices using other DNS may still work." Web: "Connected, and name lookups work, but secure websites aren't loading. Started at 3:42 pm." |
-| **Unreliable** | Any Unreliable trigger (below) in the current run | Stalling now: "The internet is stalling right now: replies are taking 12 s. It seems to have started at 3:42 pm." Otherwise: "The internet is unreliable since 3:42 pm. It keeps stalling: 4 times in the last 15 minutes, the longest 32 s. Some replies took over 30 s." |
+| **Home network problem** | An open Home network incident, with the gateway's state fresh | Gateway silent (a live reply silence): "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." Gateway answering, but late: "The connection to our router is very slow, so the internet will seem slow or broken too. Started about 3:42 pm." |
+| **Down** | An open Internet incident, with at least 2 internet targets in a **live reply silence** (no reply arriving at all) for the last 5 s. This uses the live silence signal, not "lost," which is only final after the 90 s horizon. | Beyond the router: "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." Locality undetermined: "The internet is down. It seems to have started at 3:42 pm. Home Watch can't tell yet whether it's our network or past it." |
+| **Websites not loading** | An open DNS or Router DNS incident with fresh DNS results; or an open Web incident with fresh Web results **and** fresh, working pings and DNS. That's what lets the Web sentence claim "connected" and "lookups work." | DNS: "Connected, but looking up website names is failing, so most websites won't load. Started at 3:42 pm." Router DNS: "Connected, but the router's name lookups are failing. Devices using other DNS may still work." Web: "Connected, and name lookups work, but secure websites aren't loading. Started at 3:42 pm." |
+| **Unreliable** | An active Unreliable run (below) | Stalling now: "The internet is stalling right now: replies are taking 12 s. It seems to have started at 3:42 pm." Otherwise: "The internet is unreliable since 3:42 pm. It keeps stalling: 4 times in the last 15 minutes, the longest 32 s. Some replies took over 30 s." |
 | **Slow** | An open Slow period | "The internet is working, but slow. Replies take about 1.2 s (usually 25 ms)." |
 | **Not measuring** | The internet quorum is unknown (fewer than 2 internet targets with fresh results) and nothing above holds | "Home Watch can't tell right now. It isn't getting enough measurements." |
 | **Working** | The internet quorum is known, and nothing above holds | "The internet is working." If there was a problem in the last 24 h: "Last problem: 2:14 pm today, 30 s." |
 
-Not measuring sits low on purpose. An outage seen by 2 targets is reported even if other probes are unknown, and
+Not measuring sits low on purpose (except as described under Runs). An outage seen by 2 targets is reported even if other probes are unknown, and
 Working is never shown without a known quorum.
 
 **Unreliable triggers.** Only the **internet quorum** counts. A slow reply from the ISP first hop or from one provider
@@ -305,13 +306,23 @@ alone never makes the internet "unreliable." Each trigger has its own start time
 
 | Trigger | Start time |
 |---|---|
-| An open Internet incident whose quorum is still getting replies, only late ones ("stalling now") | The incident's start |
+| Any open Internet incident that isn't Down ("stalling now"): some replies arrive, late, or one target is silent while another is late | The incident's start |
 | 2 or more Internet incidents in the last 15 min | The first of them |
-| At least 2 internet targets with a reply over the degraded threshold (default 10 s) within the same 10 s | That first late reply |
+| At least 2 internet targets with a reply over the degraded threshold (default 10 s) within the same 10 s | The arrival of the first qualifying reply |
 | Quorum-impaired time is 5% or more of known time over the last 15 min | The first impaired moment in that window |
 
-A **run** lasts while any trigger holds, and ends after 15 minutes with none. The run's "since" is the earliest start
-among its triggers.
+**An open Internet incident is always Down or Unreliable**, never Working: the first trigger catches every open
+Internet incident that Down doesn't.
+
+**Runs:**
+
+- A **run** starts with the first trigger. Its "since" is the earliest start among its triggers.
+- It stays active, and the row keeps matching, until **15 minutes of measured quiet**: the internet quorum known and
+  no trigger firing for that whole time.
+- Unknown time pauses that count; it never adds to it. A sender gap can't end a run by letting its triggers age out.
+- While a run has no trigger firing **and** the quorum is unknown, the page shows Not measuring, and the run is kept.
+- When the run ends, "Steady again since" uses the moment the last trigger cleared, which is the start of the
+  measured quiet.
 
 - **"Seems to have started."** Start times are the first impaired moment, not the moment of detection. The page says
   "seems to" because the first seconds are confirmed only after the fact.
@@ -354,7 +365,7 @@ live/                             written continuously; not backed up
   notes.json  settings.json  heartbeat
 history/                          published snapshots of live/; the only backed-up directory (storage.paths)
   snap-<id>/                      one complete snapshot: live/'s layout minus heartbeat, plus manifest.json
-                                  (snapshot id, watermark, and the settings, first hop and default route in force) and COMPLETE
+                                  (snapshot id, watermark, and the settings, validated first hop and default route in force) and COMPLETE
 ```
 
 Home Base takes single simple names in `storage.paths`, so `history` is the only one listed.
@@ -502,10 +513,10 @@ One page, mobile first (390 px up), all assets relative so it works under `/watc
    hours. It tests the clustered-hours pattern.
 5. **Incidents:** newest first. Each shows a verdict chip, the first-hop finding, impaired seconds over span, and a
    late-burst mark. Tapping one opens its clip as a per-probe chart.
-6. **Notes:** a dated timeline. Parents add a note with a time (default now) and text. Examples: "New modem
+6. **Notes:** a dated timeline. Parents (tailnet mode) or the `ADMIN_TOKEN` holder (local mode) add a note with a time (default now) and text. Examples: "New modem
    installed", "ISP chat: notated, tech visit if it continues", "Digging near the service box (approx.)". Notes
    appear as markers on the strips, the heatmap and the reports.
-7. **Settings:** thresholds and the first-hop override. Parents only.
+7. **Settings:** thresholds and the first-hop override. Parents only in tailnet mode; the `ADMIN_TOKEN` holder in local mode.
 8. **Reports:** see below.
 
 ## Reports
@@ -824,3 +835,13 @@ incident life. What changed:
 | Unreliable could fire on one probe; no start time without an incident | Only the internet quorum counts. A trigger table, each trigger with its own start time. Run rules. |
 | Writer rule conflicted (parents vs administrators) | One rule: the directory's `parent` role writes; `ADMIN_TOKEN` in local mode. |
 | Nits | Explicit app lists noted as the exception to household access. Recovery wording per status. Default route in the snapshot's replay seed. |
+
+**Codex round 7** asked for changes.
+
+| Finding | Change |
+|---|---|
+| Down relied on "lost," which is final only after 90 s | Down uses the live reply-silence signal: 2 internet targets with no reply arriving for the last 5 s. |
+| Working could show during an open Internet incident | Any open Internet incident that isn't Down is an Unreliable ("stalling now") trigger. An open Internet incident is always Down or Unreliable. |
+| Incident rows could claim more than fresh evidence shows | Every row needs fresh evidence. Home network has silent-gateway and slow-gateway sentences. The Web row needs fresh working pings and DNS. |
+| The Unreliable row and recovery used different clocks; a gap could end a run | A run ends only after 15 min of measured quiet. Unknown time pauses the count. A paused run with no trigger shows Not measuring. "Steady again since" is when the last trigger cleared. |
+| Nits | The late-reply trigger starts at the first qualifying reply's arrival. Writers qualified by mode on the page. "Validated first hop" in the manifest. |
