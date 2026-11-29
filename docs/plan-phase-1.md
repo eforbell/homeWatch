@@ -46,7 +46,7 @@ they rule out one provider (Cloudflare) dropping pings on its own. Phase 1 adds 
 | History | **Keep a long history, compacted.** Raw per-second samples are kept 30 days, plus the minutes around every incident forever. Everything else is reduced to minute and then hourly summaries, kept for years. See Storage. |
 | Reports | CSV and PDF, for a chosen date range. |
 | Public IPs | **Never in the repo, and out of reports by default.** See "What reports contain." |
-| Thresholds | **Start with the defaults below. Administrators tune them** from the page. |
+| Thresholds | **Start with the defaults below. Parents tune them** from the page. |
 | Who can see it | **Everyone in the household, kids included.** It answers the question "is the internet down?" for whoever is asking. The catalog doesn't mark Home Watch administrator-only, so Home Base gives every member access by default. Only parents can write notes and change settings. |
 | The top of the page | **A plain-language answer**, not a technical verdict: Working, Slow, Unreliable, Down, plus when it started and how bad it is. The probe detail sits below it for the operator. |
 
@@ -93,7 +93,7 @@ router's own table, which we can't read. Instead, Home Watch finds it from the o
   - the default route changes;
   - a different hop is validated at TTL 2;
   - or rediscovery has failed for 7 days in a row, at times with no incident open.
-- **Override:** in Settings, an administrator can pin the first hop to an address. Pinning is validated: the address
+- **Override:** in Settings, a parent can pin the first hop to an address. Pinning is validated: the address
   must have answered at TTL 2 at least once on the current default route. A route change suspends the pin until
   it validates again.
 - This was checked by hand. The first hop is an ISP address that answers ordinary pings directly, in about
@@ -284,32 +284,49 @@ Every incident also records:
 
 ### The household answer: "Is the internet down?"
 
-The incidents above are the evidence. The household needs one plain answer, worked out from them every 2 s. The
-first row that matches wins:
+The incidents above are the evidence. The household needs one plain answer, worked out from them every 2 s. Every
+status says only what its evidence shows. **The first row whose evidence holds wins:**
 
-| Status | When | What the page says (examples) |
+| Status | Evidence needed | What the page says (examples) |
 |---|---|---|
-| **Not measuring** | The sender is down, or most probes are unknown | "Home Watch can't tell right now. It isn't getting measurements." |
-| **Home network problem** | An open Home network incident | "Our home network can't reach the router. The internet itself may be fine. Started about 3:42 pm." |
-| **Down** | An open Internet incident (Beyond the router or Locality undetermined) | "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." |
-| **Websites not loading** | An open DNS or Web incident | "The connection is up, but websites aren't loading (name lookups failing). Started at 3:42 pm." |
-| **Unreliable** | In the last 15 min: 2 or more Internet incidents, **or** any reply over the degraded threshold (default 10 s), **or** quorum loss of 5% or more | "The internet is unreliable since 3:42 pm. It keeps stalling: 4 times in the last 15 minutes, the longest 32 s. Some replies took over 30 s." |
+| **Home network problem** | An open Home network incident | "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." |
+| **Down** | An open Internet incident, with the quorum's targets **silent**: lost, no replies at all, for the last 5 s | Beyond the router: "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." Locality undetermined: "The internet is down. It seems to have started at 3:42 pm. Home Watch can't tell yet whether it's our network or past it." |
+| **Websites not loading** | An open DNS, Router DNS or Web incident | DNS: "Connected, but looking up website names is failing, so most websites won't load. Started at 3:42 pm." Router DNS: "Connected, but the router's name lookups are failing. Devices using other DNS may still work." Web: "Connected, and name lookups work, but secure websites aren't loading. Started at 3:42 pm." |
+| **Unreliable** | Any Unreliable trigger (below) in the current run | Stalling now: "The internet is stalling right now: replies are taking 12 s. It seems to have started at 3:42 pm." Otherwise: "The internet is unreliable since 3:42 pm. It keeps stalling: 4 times in the last 15 minutes, the longest 32 s. Some replies took over 30 s." |
 | **Slow** | An open Slow period | "The internet is working, but slow. Replies take about 1.2 s (usually 25 ms)." |
-| **Working** | None of the above | "The internet is working." Plus, if there was a problem in the last 24 h: "Last problem: 2:14 pm today, 30 s." |
+| **Not measuring** | The internet quorum is unknown (fewer than 2 internet targets with fresh results) and nothing above holds | "Home Watch can't tell right now. It isn't getting enough measurements." |
+| **Working** | The internet quorum is known, and nothing above holds | "The internet is working." If there was a problem in the last 24 h: "Last problem: 2:14 pm today, 30 s." |
 
-- **"Seems to have started."** A start time is the first impaired moment of the incident (or of the first incident
-  in an Unreliable run), not the moment it was detected. The page says "seems to" because the first seconds are
-  confirmed only after the fact.
-- **Recovery is said once, plainly.** For 30 minutes after a Down or Unreliable status ends, Working reads: "Back
-  since 3:54 pm, after 12 minutes down."
-- **Unreliable** ends after 15 minutes with none of its triggers.
+Not measuring sits low on purpose. An outage seen by 2 targets is reported even if other probes are unknown, and
+Working is never shown without a known quorum.
+
+**Unreliable triggers.** Only the **internet quorum** counts. A slow reply from the ISP first hop or from one provider
+alone never makes the internet "unreliable." Each trigger has its own start time:
+
+| Trigger | Start time |
+|---|---|
+| An open Internet incident whose quorum is still getting replies, only late ones ("stalling now") | The incident's start |
+| 2 or more Internet incidents in the last 15 min | The first of them |
+| At least 2 internet targets with a reply over the degraded threshold (default 10 s) within the same 10 s | That first late reply |
+| Quorum-impaired time is 5% or more of known time over the last 15 min | The first impaired moment in that window |
+
+A **run** lasts while any trigger holds, and ends after 15 minutes with none. The run's "since" is the earliest start
+among its triggers.
+
+- **"Seems to have started."** Start times are the first impaired moment, not the moment of detection. The page says
+  "seems to" because the first seconds are confirmed only after the fact.
+- **Recovery is said once, in words that fit what happened.** For 30 minutes after a status ends, Working reads one
+  of:
+  - after Down: "Back since 3:54 pm, after 12 minutes down."
+  - after Unreliable: "Steady again since 3:54 pm, after 25 minutes of stalls."
+  - after Websites not loading: "Websites loading again since 3:54 pm."
 - **The wording is fixed text with numbers filled in** (`lib/status-text.js`), never generated. The worst reply is
   named in seconds ("some replies took over 30 s") when it is over the degraded threshold.
-- The degraded threshold, the 15-minute window and the 5% loss level are tunable like the other thresholds.
+- The degraded threshold, the 15-minute window and the 5% level are tunable like the other thresholds.
 
 ### Tuning
 
-Every threshold above starts at its default. Administrators change them in a **Settings** section of the page,
+Every threshold above starts at its default. Parents change them in a **Settings** section of the page,
 which writes `live/settings.json`.
 
 - Changes apply from that moment on. Past incidents are not re-judged.
@@ -337,7 +354,7 @@ live/                             written continuously; not backed up
   notes.json  settings.json  heartbeat
 history/                          published snapshots of live/; the only backed-up directory (storage.paths)
   snap-<id>/                      one complete snapshot: live/'s layout minus heartbeat, plus manifest.json
-                                  (snapshot id, watermark, the settings and first hop in force) and COMPLETE
+                                  (snapshot id, watermark, and the settings, first hop and default route in force) and COMPLETE
 ```
 
 Home Base takes single simple names in `storage.paths`, so `history` is the only one listed.
@@ -450,8 +467,8 @@ instead of saving a torn copy. So the backed-up directory must almost never chan
   - The app then copies that snapshot over `live/`: notes, settings, incidents, minutes, hours, clips and events.
     Anything in `live/` after the snapshot's watermark is discarded.
   - It **rebuilds everything after the watermark by replaying `raw/`**, which holds the last 30 days. The replay
-    starts at the later of the watermark and the oldest retained raw day. It is seeded with the settings and first
-    hop in force at that moment: from the snapshot's manifest, or, if the watermark is older than retained raw, from
+    starts at the later of the watermark and the oldest retained raw day. It is seeded with the settings, first hop
+    and default route in force at that moment: from the snapshot's manifest, or, if the watermark is older than retained raw, from
     that day's **checkpoint**. Every `_context.ndjson` begins with a checkpoint: the settings, validated hop and
     default route in force at the day's start. It then applies each day's
     `raw/…/_context.ndjson`: route and hop changes, validations, and settings changes, each at the moment it
@@ -485,10 +502,10 @@ One page, mobile first (390 px up), all assets relative so it works under `/watc
    hours. It tests the clustered-hours pattern.
 5. **Incidents:** newest first. Each shows a verdict chip, the first-hop finding, impaired seconds over span, and a
    late-burst mark. Tapping one opens its clip as a per-probe chart.
-6. **Notes:** a dated timeline. Administrators add a note with a time (default now) and text. Examples: "New modem
+6. **Notes:** a dated timeline. Parents add a note with a time (default now) and text. Examples: "New modem
    installed", "ISP chat: notated, tech visit if it continues", "Digging near the service box (approx.)". Notes
    appear as markers on the strips, the heatmap and the reports.
-7. **Settings:** thresholds and the first-hop override. Administrators only.
+7. **Settings:** thresholds and the first-hop override. Parents only.
 8. **Reports:** see below.
 
 ## Reports
@@ -582,8 +599,11 @@ app implements both modes.
   - Every request but `api/health` and static assets needs a household member with access to Home Watch. **Every
     member has access by default, kids included.** The catalog doesn't mark the app administrator-only, so Home
     Base's directory grants it to everyone. Home Watch keeps no list of its own people to link members to: being
-    in the household is enough to read.
-  - The directory role is read on every request: parents can write notes and settings; everyone can read.
+    in the household is enough to read. The one exception: a member Home Base has given an explicit app list that
+    leaves out Home Watch can't open it.
+  - **Who writes:** the directory's **role**, read on every request. Members with the `parent` role write notes and
+    settings; everyone with access reads. Home Base's separate administrator flag is not used: "parent" is the one
+    writer rule, as in the other suite apps. In local mode, the writer is whoever holds `ADMIN_TOKEN`.
   - Writes are JSON from the app's own origin only.
   - Identity is trusted only over the managed Unix socket.
 
@@ -707,7 +727,7 @@ These are kept to a few files each. Each PR gets a Codex review.
 2. **Raw samples:** keep a compacted long history. Raw is kept 30 days, incident clips forever, minutes 90
    days, hours forever. Raw is not backed up.
 3. **Public IP in the PDF:** off by default. No public IPs in the public repo.
-4. **Thresholds:** start with the defaults, and administrators tune them from the page.
+4. **Thresholds:** start with the defaults, and parents tune them from the page.
 
 ## Later phases (not in this plan)
 
@@ -794,3 +814,13 @@ incident life. What changed:
 |---|---|
 | A crash while staging inside `history/` changed its ctime and looked like a restore, discarding a note | Staging moves to `live/.staging-<id>/`, renamed into `history/` in one step. The restore signal is each snapshot directory's inode and ctime, which only a re-extraction changes. The start-up rule: matching fingerprint, the intent's unrecorded snapshot, or a restore. |
 | Nits | `fsync` of nested staging directories. A start-of-day effective-state checkpoint in `_context.ndjson`, so replay from an old snapshot isn't seeded with stale settings. |
+
+**Codex round 6** asked for changes. It confirmed the round-5 storage fix.
+
+| Finding | Change |
+|---|---|
+| "Not measuring" first could hide an outage; Working could show without a known quorum | Each status has its own evidence. Not measuring moves below the incident statuses. Working requires a known quorum. |
+| Sentences overstated the evidence | Down requires silence, not just late replies. Late-but-arriving is "stalling now" under Unreliable. Locality undetermined makes no claim about the home network. Separate DNS, Router DNS and Web sentences. |
+| Unreliable could fire on one probe; no start time without an incident | Only the internet quorum counts. A trigger table, each trigger with its own start time. Run rules. |
+| Writer rule conflicted (parents vs administrators) | One rule: the directory's `parent` role writes; `ADMIN_TOKEN` in local mode. |
+| Nits | Explicit app lists noted as the exception to household access. Recovery wording per status. Default route in the snapshot's replay seed. |
