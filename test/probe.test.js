@@ -10,7 +10,8 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { createServer, listen, listenTarget, parseDefaultGateway, probeTargets } = require('../server');
+const { spawn } = require('child_process');
+const { acquireLock, createServer, listen, listenTarget, parseDefaultGateway, probeTargets } = require('../server');
 
 // A scripted stand-in for the Python sender: tests write its stdout lines and decide when it exits.
 function fakeChild() {
@@ -173,6 +174,7 @@ test('a sender exit abandons outstanding sends as unmeasured, backs off, and rec
   h.fireTimeout(1000);
   assert.equal(h.children.length, 2);
   const second = h.child();
+  h.clock.now = 7000;
   await feed(second, start(1010, 8));
   assert.deepEqual(h.of('unmeasured'), [{ type: 'unmeasured', from: 1003, to: 1010, reason: 'exit' }]);
   assert.equal(h.of('session')[1].session, '8');
@@ -240,6 +242,42 @@ test('a wall clock that moves against the monotonic clock is a clock jump, durin
   await feed(h.child(), start(900, 9));
   assert.deepEqual(h.of('clock_jump').map((j) => j.reason), ['during_run', 'across_restart']);
   assert.equal(h.of('unmeasured').length, 0, 'a gap whose end precedes its start is not recorded');
+});
+
+test('the first tick is checked against the start line', async () => {
+  const h = harness();
+  h.probe.start();
+  await feed(h.child(), start(1000), tick(1009, 51));
+  assert.deepEqual(h.of('clock_jump').map((j) => [j.reason, j.deltaS]), [['during_run', 8]]);
+});
+
+test('a wall clock stepping forward across a restart is a jump, not downtime: the gap is what this process measured', async () => {
+  const h = harness();
+  h.probe.start();
+  const c = h.child();
+  await feed(c, start(1000), tick(1001, 51));
+  c.exit(1);
+  await feed(c);
+  h.clock.now = 5000;
+  h.fireTimeout(1000);
+  await feed(h.child(), start(4606, 9));
+  assert.deepEqual(h.of('clock_jump').map((j) => [j.reason, j.deltaS]), [['across_restart', 3600]]);
+  assert.deepEqual(h.of('unmeasured').map((u) => [u.from, u.to]), [[1001, 1006]]);
+});
+
+test('a start requested while the old sender is still exiting spawns once it has', async () => {
+  const h = harness();
+  h.probe.start();
+  const old = h.child();
+  await feed(old, start(), tick(1001, 51));
+  const stopping = h.probe.stop();
+  h.probe.start();
+  assert.equal(h.children.length, 1, 'not while the old process is alive');
+  old.exit(0);
+  await stopping;
+  assert.equal(h.children.length, 2);
+  await feed(h.child(), start(1005, 9));
+  assert.equal(h.probe.health().alive, true);
 });
 
 test('a silent sender is a stall: it is killed, its sends abandoned, and it is restarted', async () => {
@@ -389,6 +427,44 @@ test('a socket a running instance still answers on is never taken over; a non-so
     await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { socket: file }, () => {}), /not a socket/);
   } finally {
     first.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale socket (nobody listening) is replaced, and the instance lock is released on failure and on request', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  const socket = path.join(dir, 'app.sock');
+  // A process that dies without closing leaves its socket file behind.
+  const holder = spawn(process.execPath, ['-e', `require('net').createServer().listen(${JSON.stringify(socket)}, () => console.log('up'))`]);
+  await new Promise((resolve) => holder.stdout.once('data', resolve));
+  holder.kill('SIGKILL');
+  await new Promise((resolve) => holder.once('exit', resolve));
+  assert.ok(fs.lstatSync(socket).isSocket(), 'the stale socket file is still there');
+  const server = createServer({ probe: { health: () => ({ alive: true, lastSampleAgeS: 0 }) } });
+  try {
+    const release = await listen(server, { socket }, () => {});
+    assert.equal(fs.readFileSync(`${socket}.lock`, 'utf8').trim(), String(process.pid));
+    await assert.rejects(listen(createServer({ probe: { health: () => ({}) } }), { socket }, () => {}), /another instance/);
+    release();
+    assert.equal(fs.existsSync(`${socket}.lock`), false);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the instance lock refuses a live owner and replaces a dead one', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  const lock = path.join(dir, 'app.sock.lock');
+  try {
+    fs.writeFileSync(lock, `${process.pid}\n`);
+    assert.throws(() => acquireLock(lock, 999999), /another instance/);
+    fs.writeFileSync(lock, '999999\n');
+    const release = acquireLock(lock, 4242);
+    assert.equal(fs.readFileSync(lock, 'utf8').trim(), '4242');
+    release();
+    assert.equal(fs.existsSync(lock), false);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

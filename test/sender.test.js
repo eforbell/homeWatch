@@ -72,6 +72,28 @@ test('two targets on one address never take each other\'s replies', { skip }, as
   }
 });
 
+test('after a pause, skipped slots are reported from the first slot that should have been sent', { skip }, async () => {
+  const child = spawn(PYTHON, ['-I', SENDER_PATH, '--target', 'lo=127.0.0.1', '--interval', '0.25', '--stagger', '0', '--horizon', '5'],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  await wait(600);
+  child.kill('SIGSTOP');
+  await wait(1200);
+  child.kill('SIGCONT');
+  await wait(400);
+  child.kill('SIGTERM');
+  await new Promise((resolve) => child.once('exit', resolve));
+  const lines = out.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const skip = lines.find((l) => l.k === 'skip');
+  assert.ok(skip, 'the pause was reported');
+  const sends = lines.filter((l) => l.k === 'send');
+  const lastBefore = sends.filter((l) => l.wall < skip.from_wall).pop();
+  assert.ok(skip.from_wall - lastBefore.wall <= 0.25 + 0.05, 'the span starts one interval after the last on-time send');
+  assert.ok(skip.missed >= 3);
+});
+
 test('through the probe: loopback sends finish on time, unanswered ones are lost after the horizon', { skip }, async () => {
   const records = [];
   const probe = createPingProbe({

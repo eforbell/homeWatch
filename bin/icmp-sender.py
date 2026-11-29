@@ -127,16 +127,19 @@ class Target:
         self.outstanding[seq] = mono
         emit({"k": "send", "target": self.label, "seq": seq, "wall": wall, "mono": mono, "ok": True})
 
-    def receive(self, horizon):
-        for _ in range(RECEIVE_BATCH):
+    def receive(self, horizon, limit=RECEIVE_BATCH):
+        """Reads up to `limit` queued replies (all of them when limit is None). Returns True if more may wait."""
+        count = 0
+        while limit is None or count < limit:
+            count += 1
             try:
                 data, source = self.sock.recvfrom(2048)
             except BlockingIOError:
-                return
+                return False
             except OSError as error:
                 emit({"k": "recv_error", "target": self.label, "errno": errno_name(error),
                       "wall": time.time(), "mono": time.monotonic()})
-                return
+                return False
             wall, mono = time.time(), time.monotonic()
             if source[0] != self.address:
                 continue
@@ -162,6 +165,7 @@ class Target:
                 emit({"k": "reply", "target": self.label, "seq": seq, "wall": wall, "mono": mono, "dup": True})
             else:
                 emit({"k": "stray", "target": self.label, "wall": wall, "mono": mono})
+        return True
 
     def expire(self, now, horizon):
         for table in (self.outstanding, self.replied):
@@ -205,30 +209,35 @@ def main(argv=None):
     next_tick = start + 1.0
     by_socket = {t.sock: t for t in targets}
 
+    # Before a tick: read every reply already queued, with no batch limit (a socket's receive buffer is finite),
+    # so the watermark never passes a reply that had arrived. Arrival time is when this process reads it, which
+    # the main loop keeps prompt: select wakes as soon as a socket is readable.
     def drain():
-        readable, _, _ = select.select(list(by_socket), [], [], 0)
-        for sock in readable:
-            by_socket[sock].receive(args.horizon)
+        for target in targets:
+            target.receive(args.horizon, limit=None)
 
     while True:
         now = time.monotonic()
         for i, target in enumerate(targets):
             if now >= next_send[i]:
+                due = next_send[i]
                 target.send()
                 next_send[i] += args.interval
                 # Suspended or starved past a whole interval: skip to this target's next slot on its own phase,
                 # so targets keep their stagger. Skipped slots were never sent and use no sequence numbers;
                 # they are reported, so the collector can mark that time unmeasured for this target.
+                # The unmeasured span starts at `due`, the slot that should have been sent: the send just made
+                # for it went out late, at `now`.
                 if next_send[i] <= now:
                     missed = int((now - next_send[i]) // args.interval) + 1
                     wall_now = time.time()
                     emit({"k": "skip", "target": target.label, "missed": missed,
-                          "from_wall": wall_now - (now - next_send[i]), "to_wall": wall_now})
+                          "from_wall": wall_now - (now - due), "to_wall": wall_now})
                     next_send[i] += missed * args.interval
         if now >= next_tick:
-            # Report every reply that has already arrived before declaring this tick's watermark.
-            drain()
+            # The watermark's time is fixed first; then every reply already queued is reported before it.
             tick_mono = time.monotonic()
+            drain()
             for target in targets:
                 target.expire(tick_mono, args.horizon)
             emit({"k": "tick", "wall": time.time(), "mono": tick_mono})

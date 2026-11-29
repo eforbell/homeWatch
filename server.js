@@ -90,30 +90,73 @@ function createServer({ probe }) {
   });
 }
 
-// Resolves true if something accepts connections on the socket path: a live instance owns it.
-function socketInUse(socketPath) {
-  return new Promise((resolve) => {
+// 'live' if something accepts connections on the socket path, 'stale' only when the connection is refused
+// (a socket file nobody listens on). Any other error is thrown: it proves nothing either way.
+function socketState(socketPath) {
+  return new Promise((resolve, reject) => {
     const conn = net.connect(socketPath);
-    conn.once('connect', () => { conn.destroy(); resolve(true); });
-    conn.once('error', () => resolve(false));
+    conn.once('connect', () => { conn.destroy(); resolve('live'); });
+    conn.once('error', (error) => (error.code === 'ECONNREFUSED' ? resolve('stale') : reject(error)));
   });
 }
 
-// A socket left by a previous run is replaced; one a running instance still answers on is not, so a second
-// instance can't cut the first off. Any other file at the path is an error.
-async function listen(server, target, onListening) {
-  if (!target.socket) return server.listen(target.port, target.host, onListening);
-  let existing = null;
-  try { existing = fs.lstatSync(target.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (existing && !existing.isSocket()) throw new Error(`${target.socket} exists and is not a socket`);
-  if (existing) {
-    if (await socketInUse(target.socket)) throw new Error(`${target.socket} is in use by another running instance`);
-    fs.unlinkSync(target.socket);
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+
+// One instance per socket: `<socket>.lock` holds the owner's pid, created exclusively. A lock whose pid is no
+// longer running is stale and replaced. (Two instances finding the same stale lock in the same instant could
+// still race; Home Base runs one systemd service, so that needs a person starting two by hand at once.)
+// Returns a release function.
+function acquireLock(lockPath, pid = process.pid) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, `${pid}\n`);
+      fs.closeSync(fd);
+      return () => {
+        try { if (fs.readFileSync(lockPath, 'utf8').trim() === String(pid)) fs.unlinkSync(lockPath); } catch { /* gone */ }
+      };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    const owner = Number(fs.readFileSync(lockPath, 'utf8').trim());
+    if (Number.isInteger(owner) && owner > 0 && pidAlive(owner)) throw new Error(`${lockPath}: another instance (pid ${owner}) is running`);
+    fs.unlinkSync(lockPath);
   }
-  return server.listen(target.socket, () => {
-    fs.chmodSync(target.socket, 0o660);
-    onListening();
-  });
+  throw new Error(`${lockPath}: could not take the instance lock`);
+}
+
+// Takes the instance lock, then replaces a stale socket (never a live one, never another kind of file) and
+// listens. Resolves to a release function for the lock.
+async function listen(server, target, onListening) {
+  if (!target.socket) {
+    server.listen(target.port, target.host, onListening);
+    return () => {};
+  }
+  const release = acquireLock(`${target.socket}.lock`);
+  try {
+    let existing = null;
+    try { existing = fs.lstatSync(target.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (existing && !existing.isSocket()) throw new Error(`${target.socket} exists and is not a socket`);
+    if (existing) {
+      if (await socketState(target.socket) === 'live') throw new Error(`${target.socket} is in use by another running instance`);
+      fs.unlinkSync(target.socket);
+    }
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(target.socket, () => {
+        server.off('error', reject);
+        fs.chmodSync(target.socket, 0o660);
+        onListening();
+        resolve();
+      });
+    });
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 async function main() {
@@ -127,7 +170,7 @@ async function main() {
 
   const server = createServer({ probe });
   const target = listenTarget();
-  await listen(server, target, () => {
+  const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
     console.log(`[home-watch] listening on ${where}; probing ${targets.map((t) => t.label).join(', ')}`);
   });
@@ -141,6 +184,7 @@ async function main() {
     shuttingDown = true;
     setTimeout(() => process.exit(1), 10000).unref();
     await Promise.all([probe.stop(), new Promise((resolve) => server.close(resolve))]);
+    releaseLock();
     process.exit(0);
   };
   process.on('SIGTERM', shutdown);
@@ -154,4 +198,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createServer, listen, listenTarget, parseDefaultGateway, probeTargets };
+module.exports = { acquireLock, createServer, listen, listenTarget, parseDefaultGateway, probeTargets };
