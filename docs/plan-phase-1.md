@@ -290,7 +290,7 @@ supporting probes have gone unknown doesn't qualify for its row. **The first row
 
 | Status | Evidence needed | What the page says (examples) |
 |---|---|---|
-| **Home network problem** | An open Home network incident, with the gateway's state fresh, and one of two cases. **Silent:** the gateway **and** at least 2 internet targets in a live reply silence. **Slow:** the gateway answering, but late. A silent gateway while internet replies still arrive is the router ignoring pings, not a home network problem, so this row doesn't apply and the rows below decide. | Silent: "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." Slow: "The connection to our router is very slow, so the internet will seem slow or broken too. Started about 3:42 pm." |
+| **Home network problem** | An open Home network incident, with the gateway's state fresh, and one of two cases. **Silent:** the gateway in a live reply silence, and **no** internet target replying: every known internet target silent, at least 2 of them. **Slow:** the gateway answering, but late. A silent gateway while any internet reply still arrives is the router ignoring pings, not a home network problem, so this row doesn't apply and the rows below decide. | Silent: "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." Slow: "The connection to our router is very slow, so the internet will seem slow or broken too. Started about 3:42 pm." |
 | **Down** | An open Internet incident, with at least 2 internet targets in a **live reply silence** (no reply arriving at all) for the last 5 s. This uses the live silence signal, not "lost," which is only final after the 90 s horizon. | Beyond the router: "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." Locality undetermined: "The internet is down. It seems to have started at 3:42 pm. Home Watch can't tell yet whether it's our network or past it." |
 | **Websites not loading** | An open DNS or Router DNS incident whose **latest** DNS attempt failed and is fresh; or an open Web incident whose **latest** Web attempt failed and is fresh, **with** fresh, working pings and DNS. After the first success, the row stops matching, even while the incident waits for its second success to close. That's what lets the Web sentence claim "connected" and "lookups work." | DNS: "Connected, but looking up website names is failing, so most websites won't load. Started at 3:42 pm." Router DNS: "Connected, but the router's name lookups are failing. Devices using other DNS may still work." Web: "Connected, and name lookups work, but secure websites aren't loading. Started at 3:42 pm." |
 | **Unreliable** | An active Unreliable run (below) | Stalling now: "The internet is stalling right now: replies are taking 12 s. It seems to have started at 3:42 pm." Otherwise: "The internet is unreliable since 3:42 pm. It keeps stalling: 4 times in the last 15 minutes, the longest 32 s. Some replies took over 30 s." |
@@ -320,7 +320,8 @@ first trigger catches every one the rows above don't. With the quorum unknown, i
 - It stays active, and the row keeps matching, until **15 minutes of measured quiet**: the internet quorum known and
   no trigger firing for that whole time.
 - Unknown time pauses that count; it never adds to it. A sender gap can't end a run by letting its triggers age out.
-- While a run has no trigger firing **and** the quorum is unknown, the page shows Not measuring, and the run is kept.
+- **Whenever the internet quorum is unknown, Unreliable never shows**, whichever triggers are still inside their
+  window. The page shows Not measuring, and the run is kept.
 - When the run ends, "Steady again since" is the **first measured moment after the last trigger cleared**. If a
   trigger expired during a sender gap, that is when measurement resumed, never a time inside the gap.
 
@@ -854,3 +855,10 @@ incident life. What changed:
 | A silent gateway can still forward traffic | The Home network row's silent case also needs the internet targets silent. A silent gateway with internet replies arriving falls to the rows below. |
 | "Steady again since" could point into a gap | It is the first measured moment after the last trigger cleared. |
 | Nits | "Always Home network, Down or Unreliable" with a known quorum. The DNS and Web rows follow the latest attempt, so the banner clears on the first success. |
+
+**Codex round 9** found two contradictions, both fixed. The operator then closed the review.
+
+| Finding | Change |
+|---|---|
+| An unknown quorum could still show Unreliable through a windowed trigger | With the quorum unknown, Unreliable never shows: Not measuring does, and the run is kept. |
+| Home network silent case vs one internet target still replying | The silent case needs no internet target replying (every known one silent, at least 2). Any internet reply sends the decision to the rows below. |
