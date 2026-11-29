@@ -41,6 +41,7 @@ they rule out one provider (Cloudflare) dropping pings on its own. Phase 1 adds 
 | Where it runs | The wired home server: 1 Gb/s full duplex, on a switch behind the router. |
 | Second vantage point | **Yes, in phase 2:** a second Home Watch on the other server. Phase 1 stamps every record with the node it came from, so the two can be merged later. |
 | What the verdict claims | **Only what the probes show.** The top-level verdict is where impairment was measured (home network, beyond the router, one provider, DNS, web). Whether the ISP's first hop went silent too is shown as **supporting evidence**, never as proof that "our line" failed. See "Where does it break?" |
+| How pings are sent | **Home Watch's own sender, `bin/icmp-sender.py`** (stdlib Python, unprivileged ICMP sockets), not `ping`. It records every send and reply exactly. Approved by the operator after Codex round 3. |
 | Storage | **Files, no database.** Same model as Home Drop. |
 | History | **Keep a long history, compacted.** Raw per-second samples are kept 30 days, plus the minutes around every incident forever. Everything else is reduced to minute and then hourly summaries, kept for years. See Storage. |
 | Reports | CSV and PDF, for a chosen date range. |
