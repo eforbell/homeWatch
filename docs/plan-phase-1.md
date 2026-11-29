@@ -54,9 +54,9 @@ The path is: home server → switch → **LAN gateway** (the router) → modem �
 
 | Probe | Target | How | Every |
 |---|---|---|---|
-| LAN gateway | The default-route gateway from `ip route` | `ping` | 1 s |
-| ISP first hop | Discovered: the hop at TTL 2 (see below) | `ping` | 1 s |
-| Internet | 1.1.1.1, 8.8.8.8, 9.9.9.9: three providers, all anycast | `ping` | 1 s |
+| LAN gateway | The default-route gateway from `ip route` | ICMP echo (the sender, below) | 1 s |
+| ISP first hop | Discovered: the hop at TTL 2 (see below) | ICMP echo | 1 s |
+| Internet | 1.1.1.1, 8.8.8.8, 9.9.9.9: three providers, all anycast | ICMP echo | 1 s |
 | DNS | `one.one.one.one` and `dns.google`, each looked up through the router's resolver and directly at 1.1.1.1 and 8.8.8.8 | Node `dns.Resolver` with `tries: 1`, inside a 2 s total deadline | 10 s |
 | Web | `https://1.1.1.1/cdn-cgi/trace` (no DNS needed) and `https://www.google.com/generate_204` | Node `https`, IPv4 only, a fresh connection each time, 5 s total deadline | 30 s |
 | Egress IP | The `ip=` line of the Cloudflare trace response. This is the **observed egress address**, which could be shared if the ISP ever uses carrier NAT. | From the Web probe | Recorded on change |
@@ -165,8 +165,12 @@ at any moment, in one of these states:
 - **impaired:** for ping probes, either of two things:
   - a **bad slot.** A send that ends lost, late or error, or is still outstanding past the late threshold, impairs
     its own slot: from its send time to the next send's time.
-  - a **reply silence.** The time between two reply arrivals from the same target is impaired when they are at
-    least the late threshold (2 s) apart. The silence is cut to time the sender was actually running.
+  - a **reply silence.** A silence **opens** once the late threshold (2 s) has passed with no reply arriving from
+    that target. It counts from the last reply's arrival. It then grows with measured time until a reply arrives or
+    measurement stops. The second reply isn't needed to know a silence happened.
+
+    Because a silence reaches back at most 2 s before the moment it's known, and minutes stay open for the 90 s
+    horizon, a silence never revises a sealed minute. Time the sender wasn't running is cut out as unmeasured.
 
   Reply silence matches the report script's measure: the gap between replies arriving, measured to the
   millisecond. A 5.7 s silence holding only three late sends counts as 5.7 s impaired. For DNS and Web, a failed
@@ -292,7 +296,9 @@ stored in UTC, as epoch seconds, and shown in the household timezone.
 
 ```
 raw/                              working set; the source of truth for the last 30 days; not backed up
-  YYYY-MM-DD/<probe>.csv          outstanding + final records per send; closed days gzipped; 30 days
+  YYYY-MM-DD/<probe>.csv          sent + final records per send; closed days gzipped; 30 days
+  YYYY-MM-DD/_context.ndjson      what replay needs to judge those days: default-route and first-hop changes,
+                                  hop validations, settings changes, sender starts and stops; same retention
 live/                             written continuously; not backed up
   minutes/YYYY-MM-DD.ndjson.gz    per minute per probe (fields below); 90 days
   hours/YYYY-MM.ndjson.gz         per hour per probe, same fields; forever
@@ -355,8 +361,9 @@ full detail.**
   Day close cuts no clips; clip jobs run when due (see "An incident's life").
 
   A day whose close didn't finish is closed again on the next start.
-- **Clips are cut by their clip jobs** (see "An incident's life"). On start, pending clip jobs whose raw data still
-  exists run; any whose raw data is gone are marked "clip unavailable."
+- **Clips are cut by their clip jobs** (see "An incident's life"). On start, pending clip jobs that are finalized,
+  past their due time, and whose raw data still exists, run. Jobs not yet due wait for their timer. Any whose raw
+  data is gone are marked "clip unavailable."
 - **Days and DST.** A day is a household-timezone calendar day: 23, 24 or 25 hours. Hour buckets are UTC hours,
   labeled in the household timezone. The heatmap shows a DST day's repeated hour twice.
 
@@ -379,11 +386,13 @@ instead of saving a torn copy. So the backed-up directory must almost never chan
 
 - **The app never writes `history/` directly.** It writes `live/`. A publish never edits a snapshot in place. It
   builds a whole new one, then switches over in one step:
-  1. Build `history/.staging-<id>/`. Unchanged files are hard links to the previous snapshot's files (immutable,
-     so this is safe and costs no space); changed files are copies.
-  2. `fsync`, then write `manifest.json` and `COMPLETE`.
-  3. Rename the directory to `history/snap-<id>`, which is atomic.
-  4. Delete snapshots older than the previous one.
+  1. Write an intent record to `live/`: "publishing snap-<id>". `fsync` it.
+  2. Build `history/.staging-<id>/`. Unchanged files are hard links to the previous snapshot's files (immutable,
+     so this is safe and costs no space); changed files are copies. Write `manifest.json`, then `COMPLETE`.
+  3. `fsync` every new file, `manifest.json`, `COMPLETE`, and the staging directory itself.
+  4. Rename the directory to `history/snap-<id>`, which is atomic. `fsync` `history/`.
+  5. Record in `live/` the published id and `history/`'s identity (below). `fsync` it.
+  6. Delete snapshots older than the previous one, then `fsync` `history/` again and record its identity again.
 - **A snapshot is valid only if it has `COMPLETE` and isn't named `.staging-*`.** A publish interrupted at any step
   leaves the previous snapshot intact. A backup taken then holds the previous snapshot and maybe a half-built
   staging directory, which restore ignores. A backup taken during the build can fail, but it fails cleanly.
@@ -391,13 +400,26 @@ instead of saving a torn copy. So the backed-up directory must almost never chan
   (about 10 MB), and unchanged files are hard links, so a publish takes about a second.
 - **Restore makes the restored snapshot authoritative**, whether it is older or newer than `live/`. Detection
   doesn't compare ages:
-  - `live/` records the id of the last snapshot it published. On start, if the newest valid snapshot in `history/`
-    has a different id, `history/` was replaced from outside. That means a restore.
+  - **The signal is `history/`'s identity:** its device, inode and **ctime** (the status-change time, to the
+    nanosecond), recorded by step 5 or 6 of each publish.
+    - Home Base's restore deletes `history/` and extracts the backup fresh. That always gives the directory a new
+      ctime. `tar` can restore modification times but can never set a ctime, so the signal holds even when the
+      restored snapshot has the same id as the current one.
+    - On start, a recorded identity that doesn't match the directory means `history/` was replaced from outside: a
+      restore.
+  - **The one exception** is the app's own interrupted publish. If the mismatch is explained by a crash between
+    steps 4 and 5 (the newest snapshot is exactly the intent recorded in step 1), the app records the new identity
+    and carries on.
+  - **A false alarm costs little.** If something else ever touches `history/`'s ctime, the app falls back to its own
+    latest snapshot and rebuilds from raw. Every note and settings change is published at once, so nothing the
+    operator wrote is lost.
   - The app then copies that snapshot over `live/`: notes, settings, incidents, minutes, hours, clips and events.
     Anything in `live/` after the snapshot's watermark is discarded.
   - It **rebuilds everything after the watermark by replaying `raw/`**, which holds the last 30 days. The replay
-    uses the settings and first hop from the snapshot's manifest, and the first-hop changes recorded in raw-era
-    events. Rebuilt incidents are marked "rebuilt after restore."
+    starts from the settings and first hop in the snapshot's manifest. It then applies each day's
+    `raw/…/_context.ndjson`: route and hop changes, validations, and settings changes, each at the moment it
+    happened. That file lives with raw, so the restore doesn't discard it. Rebuilt incidents are marked "rebuilt
+    after restore." When the rebuild finishes, the current settings are the restored snapshot's.
   - Time after the watermark with no raw data is marked **unknown**.
   - Notes and settings changed after the watermark are lost: the one honest limit, which the page states after a
     restore.
@@ -576,7 +598,7 @@ These are kept to a few files each. Each PR gets a Codex review.
 |---|---|---|
 | 1 | homeWatch | This plan. |
 | 2 | homeWatch | Scaffold, `.gitignore` (`raw/`, `live/`, `history/`, `.env`, exports), `bin/icmp-sender.py` (the sender), `lib/ping-probe.js` (spawn, read events, the ledger, sent and final records, horizon, restarts, unmeasured gaps), `api/health`. The sender is tested against the LAN gateway, and against a target that never answers. |
-| 3 | homeWatch | `lib/classify.js`: per-second states, reply silence, quorum, intervals, every incident type, the incident life, verdicts, the first-hop finding, late bursts. Also the replay tool with its replay-mode flag. |
+| 3 | homeWatch | `lib/classify.js`: millisecond interval states and the sweep, reply silence, quorum, intervals, every incident type, the incident life, verdicts, the first-hop finding, late bursts. Also the replay tool with its replay-mode flag. |
 | 4 | homeWatch | `lib/store.js`: raw, minutes with histograms and classifier counts, incident journal, clip jobs, heartbeat, the writer queue, torn-line recovery. |
 | 5 | homeWatch | `lib/compact.js` and `lib/publish.js`: final minutes, day close, hours, clips, retention with clip pins, idempotent re-close, the `history/` snapshot, rebuild after restore. |
 | 6 | homeWatch | First-hop discovery, retention of the validated hop, the override, DNS and Web probes, egress IP and events. |
@@ -709,3 +731,14 @@ What changed:
 | The whole-second tick grid can't hold a 5.7 s silence exactly | Impairment is kept as millisecond-timestamped intervals. Quorum is found by sweeping interval endpoints. The 5 s minimum is on elapsed time. Buckets get each interval's overlap in ms. |
 | A failed rediscovery could drop the first hop mid-outage | The last validated hop is probed through silence. Rediscovery is skipped during Internet incidents. The hop is replaced only on a route change, a newly validated hop, or 7 days of failed rediscovery outside incidents. |
 | Close and clip timing conflicts | Detected close follows each type's own rule. Clip jobs run on their own timer only once finalized and due. Day close cuts no clips. |
+
+**Codex round 4** asked for changes. It confirmed the sender, the first hop probed through silence, and the
+incident life. What changed:
+
+| Finding | Change |
+|---|---|
+| Reply silence needed a second reply, so it could revise a sealed minute | A silence opens once 2 s pass without a reply and grows with measured time. It reaches back at most 2 s, inside the 90 s horizon. |
+| The snapshot publish had a durability gap | Intent record first. Files, manifest, `COMPLETE` and the staging directory are `fsync`ed before the rename. `history/` is `fsync`ed after it, then the published id and identity are recorded. |
+| Snapshot id alone couldn't detect a restore | `history/`'s device, inode and ctime are the signal (Home Base's restore deletes and re-extracts; `tar` can't set a ctime). The intent record explains the app's own interrupted publish. A false alarm costs little. |
+| Restore discarded the events replay needs | `raw/…/_context.ndjson` keeps route, hop, validation, settings and sender events beside the raw samples, with the same retention. |
+| Nits | Probe table says ICMP echo. PR 3 says interval states. Startup clip jobs run only when due. |
