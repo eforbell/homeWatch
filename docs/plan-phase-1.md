@@ -1,6 +1,6 @@
 # Plan: Home Watch phase 1 — is the internet getting out?
 
-Status: proposed, not built. Revised after Codex review round 1 (see the end).
+Status: approved plan, not built. Revised through Codex review round 9 (see the end).
 
 ## Why
 
