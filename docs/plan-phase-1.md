@@ -84,75 +84,92 @@ router's own table, which we can't read. Instead, Home Watch finds it from the o
   `tracepath` is installed on the home server and needs no privileges.
 - It runs at start, every hour, after every incident closes, and when the default route changes. A different
   answer is recorded as an event, "observed first hop changed." That says only what was seen, not why.
-- **When rediscovery fails** (TTL 2 silent this hour), the previously validated hop is kept for up to 24 h, provided
-  it keeps answering pings and the default route hasn't changed. After that, or on a route change, it becomes
-  undiscovered.
+- **The last validated hop keeps being probed through silence.** A failed rediscovery (TTL 2 silent) never
+  removes it, because silence during an outage is exactly what it is there to measure. Rediscovery is skipped
+  while an Internet incident is open. The hop is replaced or dropped only when:
+  - the default route changes;
+  - a different hop is validated at TTL 2;
+  - or rediscovery has failed for 7 days in a row, at times with no incident open.
 - **Override:** in Settings, an administrator can pin the first hop to an address. Pinning is validated: the address
   must have answered at TTL 2 at least once on the current default route. A route change suspends the pin until
   it validates again.
 - This was checked by hand. The first hop is an ISP address that answers ordinary pings directly, in about
   12–20 ms. The address itself stays out of this repo.
 
-### Running ping without privileges
+### Sending pings without privileges
 
-App services run with `NoNewPrivileges=yes`, which ignores `ping`'s file capability. `ping` then falls back to
-unprivileged ICMP sockets, which `net.ipv4.ping_group_range` allows. On the home server that range is
-`0 2147483647` (every group). `setpriv --no-new-privs ping -n -D -O 1.1.1.1` was tested there by hand and works.
+App services run with `NoNewPrivileges=yes`. The kernel's unprivileged ICMP sockets need no capability; they only
+need `net.ipv4.ping_group_range` to cover the app's group. On the home server that range is `0 2147483647` (every
+group). `setpriv --no-new-privs ping -n -D -O 1.1.1.1` was tested there by hand and works.
 
-That hand test isn't enough. PR 10 also proves it **inside the generated systemd unit, as the app's own user**, with
-a ping to the LAN gateway, which works offline. Home Base preflight checks the range covers the app's group.
+That hand test isn't enough. PR 10 also proves it **inside the generated systemd unit, as the app's own user**,
+with a probe to the LAN gateway, which works offline. Home Base preflight checks that the range covers the app's
+group, and that `python3` (3.8 or later) and `tracepath` are present.
 
-## Reading pings: one outcome per packet sent
+## The sender: one exact record per packet
 
-One long-running child per ping target: `ping -n -D -O -i 1 <target>`, as in `ping-tail.sh`.
+The hand-run loggers used `ping`. Home Watch doesn't. Reading `ping`'s text output can't give an exact ledger:
 
-- **The ledger is ping's sequence space.** ping prints nothing when a send succeeds. Instead, every transmitted
-  sequence number later shows up once, either as a reply or as `-O`'s "no answer yet." So:
-  - **Seeing sequence N means every lower sequence in the session was attempted.** A sequence that never shows up
-    in either form is **unmeasured**. If ping printed a send error without a sequence at that moment (for
-    example `sendmsg: Network is unreachable`), it is an **error** instead.
-  - **Send times.** A reply gives its send time as `-D`'s arrival time minus the RTT. A "no answer yet" gives it as
-    the line's own `-D` time minus one interval. Both are checked against the Node process's monotonic receipt time.
-    The nominal "session start + sequence × interval" is used only to order lines, never as a time.
-  - **Raw records are written twice:** an `outstanding` record when a packet goes unanswered, then a `final` record.
-    After a crash or restart, any `outstanding` with no `final` becomes **unmeasured**. Its reply can no longer be
-    seen, so the packet is never counted as lost. Open minutes are rebuilt from these raw records on start.
-- **Every packet sent gets exactly one final outcome:**
+- it prints nothing when a send succeeds;
+- `-O` prints "no answer yet" just before the next send, so the send time has to be guessed;
+- a local send error can be printed without a sequence number.
+
+Instead, a small sender, `bin/icmp-sender.py`, writes down every send itself. It is Python because Node has no
+ICMP socket API. It uses the standard library only and is run with `python3 -I`.
+
+- **One process for all ping targets.** It opens one unprivileged ICMP socket (`SOCK_DGRAM`, `IPPROTO_ICMP`) per
+  target and sends one echo request per target per second. The targets are staggered 200 ms apart, so they don't
+  burst together.
+- **It prints one JSON line per event** on stdout:
+  - a **send**: target, sequence, wall-clock and monotonic time (both taken immediately before `sendto`), and the
+    result (`ok`, or the errno, such as `ENETUNREACH`);
+  - a **reply**: target, sequence, wall-clock and monotonic arrival time, and the RTT (arrival minus send, on the
+    monotonic clock);
+  - a **tick** every second, even when nothing else happened, so a stalled sender is noticed within 3 s.
+- **Sequences** are the sender's own 32-bit counter per target; the low 16 bits go on the wire. A reply is matched
+  to the outstanding send with the same low 16 bits. That match can't be ambiguous: the wire number takes 65,536 s
+  (about 18 h) to wrap, against a 90 s horizon. Duplicate replies are counted but never change an outcome.
+
+The Node process reads these lines and keeps the ledger:
+
+- **Every send gets exactly one final outcome:**
   - **on time:** a reply within the late threshold (default 2 s);
   - **late:** a reply after that, up to the finalization horizon;
   - **lost:** no reply by the horizon;
-  - **error:** a local send error that ping reported, such as no route. It counts as impairment, because a send that
-    can't leave is a failure.
-- **`-O`'s "no answer yet" is provisional.** At one packet a second, `-O` prints it about a second after the send. A
-  reply can still come after that. So the packet is **outstanding**, shown live as a gap, and is not loss.
-- **The finalization horizon is 90 s** (`FINALIZE_HORIZON_S`). The worst reply seen so far was 55 s. Until a packet's
-  outcome is final, the minute that holds it stays open; see Storage.
-- **Keys.** Each packet is keyed by target, child session (a new id each time ping starts) and **extended sequence**.
-  ping's `icmp_seq` is 16 bits and wraps after about 18 h at 1 Hz, so each wrap adds 65,536. Duplicate replies
-  (`DUP!`) are counted but never change an outcome.
-- **Clocks.** Deadlines (outstanding, horizon) use the Node process's monotonic clock. A wall-clock jump of more
-  than 2 s is recorded as an event.
-- **The child stops or stalls.** When a child exits, or prints nothing for 3 s, it is restarted with back-off.
-  That time is **unmeasured**, never an outage. This follows the report script's rule: no outage is inferred where
-  nothing was measured.
+  - **error:** the send itself failed. It counts as impairment, because a packet that can't leave is a failure.
+- **Outstanding** is provisional. A sent packet with no reply yet is shown live as a gap, not as loss.
+- **The finalization horizon is 90 s** (`FINALIZE_HORIZON_S`). The worst reply seen so far was 55 s. Until a
+  packet's outcome is final, the minute that holds it stays open; see Storage.
+- **Raw records are written twice:** a `sent` record when the send line arrives, then a `final` record. After a crash
+  or restart, any `sent` with no `final` becomes **unmeasured**. Its reply can no longer be seen, so the packet is
+  never counted as lost. Open minutes are rebuilt from these raw records on start.
+- **Clocks.** Deadlines (outstanding, horizon) use monotonic time. Stored times are wall-clock. A jump of more than
+  2 s between the two clocks is recorded as an event.
+- **The sender stops or stalls.** If it exits, or misses 3 ticks, it is restarted with back-off. That time is
+  **unmeasured**, never an outage. This follows the report script's rule: no outage is inferred where nothing was
+  measured.
 - **The whole service restarts.** A heartbeat is written to `live/` every 10 s. On start, the time since the last
   heartbeat is recorded as an unmeasured gap.
+- **Old `ping` logs** are turned into the same send and reply events by the replay tool, with sends inferred from
+  the sequence numbers. Events built this way are flagged as replay.
 
 ## Where does it break?
 
-### Per second, per probe
+### Per probe, over time
 
-Every probe has a state for every second:
+Impairment is kept as **time intervals with millisecond timestamps**, not as whole-second ticks. Every probe is,
+at any moment, in one of these states:
 
 - **ok**
-- **impaired:** either of two things, for ping probes:
-  - the packet sent that second is lost, late, an error, or still outstanding past the late threshold;
-  - the second falls inside a **reply silence**: a stretch with no reply arriving from that target for at least the
-    late threshold (2 s).
+- **impaired:** for ping probes, either of two things:
+  - a **bad slot.** A send that ends lost, late or error, or is still outstanding past the late threshold, impairs
+    its own slot: from its send time to the next send's time.
+  - a **reply silence.** The time between two reply arrivals from the same target is impaired when they are at
+    least the late threshold (2 s) apart. The silence is cut to time the sender was actually running.
 
-  The second check matches the report script's measure: the gap between replies arriving. A 5.7 s silence holding
-  only three late sends still counts as 5.7 s impaired. For DNS and Web, a second is impaired when the latest
-  attempt failed.
+  Reply silence matches the report script's measure: the gap between replies arriving, measured to the
+  millisecond. A 5.7 s silence holding only three late sends counts as 5.7 s impaired. For DNS and Web, a failed
+  attempt impairs the time from that attempt to the next, within its freshness limit.
 - **slow:** on time, but over the probe's slow threshold. Defaults: 50 ms for the LAN gateway, 500 ms beyond it.
 - **unknown:** no fresh observation. Causes:
   - an unmeasured gap;
@@ -163,19 +180,20 @@ Every probe has a state for every second:
 
 ### Impairment intervals, then incidents
 
-1. An **interval** starts at the first second where the quorum below is impaired, and ends at the last such second.
-   Using the exact second (not 10-second windows) means a 5-second gap is never missed, and two isolated misses in
-   different seconds don't add up to a failure.
-   - **Internet quorum:** at least 2 internet targets impaired in the same second, out of the 2 or more with a known
+1. An **interval** is a stretch of time where the quorum below holds, found by sweeping over every probe's
+   interval endpoints. Exact times (not 10-second windows or ticks) mean a 5-second gap is never missed, and two
+   isolated misses at different moments don't add up to a failure.
+   - **Internet quorum:** at least 2 internet targets impaired at the same moment, out of the 2 or more with a known
      state. With fewer than 2 known, the quorum is **unknown**, never "one provider." The only exception is
      **replay mode**, used for the old single-target logs, where the 1 target decides and incidents are marked
      "single target." It is a flag on the replay tool, never on in the service.
-   - **Gateway:** the gateway impaired **and** the internet quorum impaired in the same seconds. Gateway loss alone,
+   - **Gateway:** the gateway impaired **and** the internet quorum impaired at the same time. Gateway loss alone,
      while the internet is fine, is the router answering pings slowly. It is shown on its tile, but it is not an
      incident.
-   - All probes share one tick grid: whole UTC seconds. A DNS or Web result holds its state for the seconds until
-     the next attempt, within its freshness limit.
-2. An **incident** is an interval of at least 5 s (`INCIDENT_MIN_S`, matching the report script's default gap).
+   - Minute and hour buckets get each interval's **overlap with the bucket, in milliseconds**. An interval
+     crossing a minute boundary is split between the two minutes, not rounded into either.
+2. An **incident** is an interval of at least 5.000 s of elapsed time (`INCIDENT_MIN_S`, matching the report
+   script's default gap).
    Intervals separated by less than 30 s of clean, known time (`INCIDENT_MERGE_S`) are merged. Unknown time
    between two intervals neither merges nor separates them: they merge only if the **known** clean time between
    them is under 30 s. The merged incident reports its wall-clock span, its impaired seconds and its unknown seconds.
@@ -197,14 +215,15 @@ Every probe has a state for every second:
 
 Closing an incident on the page and recording it for good happen at different times:
 
-1. **Detected close:** 30 s of known clean time. The page shows the incident as ended.
+1. **Detected close:** by the type's own closing rule (the table above). The page shows the incident as ended.
 2. **Finalized:** once the horizon (90 s) has passed for the last packet inside the incident. Its counts are
    recomputed from final outcomes. A late reply can turn a "lost" into a "late," but both are impaired, so the
    interval itself never changes. Only now does the journal record the incident as closed.
 3. **Clipped:** at the incident end + 10 minutes + the horizon, so the clip's 10-minute tail is complete and
    final. The clip job is written to the journal when the incident is finalized, and it survives restarts.
-   **Retention never deletes raw data that a pending clip job needs.** The clip reader handles raw days in both
-   plain and gzipped form, so day close can gzip a day that a clip still needs.
+   Clip jobs run on their own timer, once due. Day close and startup run only jobs that are both finalized and
+   past their due time, never early. **Retention never deletes raw data that a pending clip job needs.** The clip
+   reader handles raw days in both plain and gzipped form, so day close can gzip a day that a clip still needs.
 
 ### The verdict: where it was measured, and the evidence
 
@@ -280,9 +299,9 @@ live/                             written continuously; not backed up
   incidents.ndjson                journal: open / update / merge / finalize / clip-job records, stable ids; forever
   events.ndjson                   first-hop changes, egress IP changes, restarts, gaps, clock jumps; forever
   notes.json  settings.json  heartbeat
-history/                          a published snapshot of live/; the only backed-up directory (storage.paths)
-  watermark                       the time the snapshot runs up to
-  …                               the same layout as live/, minus heartbeat
+history/                          published snapshots of live/; the only backed-up directory (storage.paths)
+  snap-<id>/                      one complete snapshot: live/'s layout minus heartbeat, plus manifest.json
+                                  (snapshot id, watermark, the settings and first hop in force) and COMPLETE
 ```
 
 Home Base takes single simple names in `storage.paths`, so `history` is the only one listed.
@@ -329,9 +348,10 @@ full detail.**
 - **Closing a day** happens at 00:05 household time plus the horizon. It runs in this order, and each step is safe
   to repeat:
   1. write the day's hours from its final minutes;
-  2. cut clips for incidents that touched the day;
-  3. gzip the day's raw files;
-  4. delete what has aged out of each tier.
+  2. gzip the day's raw files;
+  3. delete what has aged out of each tier, except raw that a pending clip job needs.
+
+  Day close cuts no clips; clip jobs run when due (see "An incident's life").
 
   A day whose close didn't finish is closed again on the next start.
 - **Clips are cut by their clip jobs** (see "An incident's life"). On start, pending clip jobs whose raw data still
@@ -356,19 +376,31 @@ Home Base backs up by running `tar` over each storage path while the app runs. I
 `tar` exits non-zero, and Home Base never writes the archive's completion marker. That backup fails cleanly
 instead of saving a torn copy. So the backed-up directory must almost never change:
 
-- **The app never writes `history/` directly.** It writes `live/`. At each publish it copies the changed `live/`
-  files into `history/`, each by temp file plus rename. It then deletes what has aged out, and writes `watermark`
-  last.
-- **Publishes are rare and short:** hourly, after day close, and after a note or settings change. Each takes well
-  under a second, so a backup that collides with one is unlikely. One that does fails cleanly, and the next backup
-  succeeds.
-- **Restore.** Home Base restores `history/` in place, possibly older than `live/` and `raw/`. On start, the app
-  compares watermarks:
-  - If `history/` is newer than `live/` (a real restore), `history/` is copied over `live/`.
-  - Minutes, hours and incidents after the watermark are then **rebuilt by replaying `raw/`**, which still holds the
-    last 30 days, through the same classifier. Rebuilt incidents are marked "rebuilt after restore."
-  - Notes and settings changed after the watermark are lost, the one honest limit, which the page states after a
+- **The app never writes `history/` directly.** It writes `live/`. A publish never edits a snapshot in place. It
+  builds a whole new one, then switches over in one step:
+  1. Build `history/.staging-<id>/`. Unchanged files are hard links to the previous snapshot's files (immutable,
+     so this is safe and costs no space); changed files are copies.
+  2. `fsync`, then write `manifest.json` and `COMPLETE`.
+  3. Rename the directory to `history/snap-<id>`, which is atomic.
+  4. Delete snapshots older than the previous one.
+- **A snapshot is valid only if it has `COMPLETE` and isn't named `.staging-*`.** A publish interrupted at any step
+  leaves the previous snapshot intact. A backup taken then holds the previous snapshot and maybe a half-built
+  staging directory, which restore ignores. A backup taken during the build can fail, but it fails cleanly.
+- **Publishes are rare and short:** hourly, after day close, and after a note or settings change. History is small
+  (about 10 MB), and unchanged files are hard links, so a publish takes about a second.
+- **Restore makes the restored snapshot authoritative**, whether it is older or newer than `live/`. Detection
+  doesn't compare ages:
+  - `live/` records the id of the last snapshot it published. On start, if the newest valid snapshot in `history/`
+    has a different id, `history/` was replaced from outside. That means a restore.
+  - The app then copies that snapshot over `live/`: notes, settings, incidents, minutes, hours, clips and events.
+    Anything in `live/` after the snapshot's watermark is discarded.
+  - It **rebuilds everything after the watermark by replaying `raw/`**, which holds the last 30 days. The replay
+    uses the settings and first hop from the snapshot's manifest, and the first-hop changes recorded in raw-era
+    events. Rebuilt incidents are marked "rebuilt after restore."
+  - Time after the watermark with no raw data is marked **unknown**.
+  - Notes and settings changed after the watermark are lost: the one honest limit, which the page states after a
     restore.
+  - A durable marker in `live/` records the restore once the rebuild finishes. A crash midway restarts the rebuild.
 - **Updates.** Home Base updates the checkout through git and leaves ignored files alone. All three directories are
   git-ignored, so they survive updates, and they are removed with the checkout on uninstall. PR 10 confirms this on
   a test host through Home Base's managed update path.
@@ -530,9 +562,9 @@ The catalog entry `home-watch` is modeled on Home Drop and Remind Me:
   - `ADMIN_TOKEN: '{{secret1}}'`, `HOUSEHOLD_TIMEZONE`, and `APP_PUBLIC_URL: '{{externalUrl}}'`. Tailnet mode's
     same-origin guard needs the last one;
   - retention days and the horizon, preserved across reinstalls.
-- Notes say the host needs `iputils-ping` and `iputils-tracepath`, and a `ping_group_range` that covers the app's
-  group.
-- **Preflight** fails the install with a clear message if the range excludes the app's group, or if `ping` or
+- Notes say the host needs `python3` (3.8 or later) and `iputils-tracepath`, and a `ping_group_range` that covers
+  the app's group.
+- **Preflight** fails the install with a clear message if the range excludes the app's group, or if `python3` or
   `tracepath` is missing.
 
 ## Build slices
@@ -542,7 +574,7 @@ These are kept to a few files each. Each PR gets a Codex review.
 | PR | Repo | What |
 |---|---|---|
 | 1 | homeWatch | This plan. |
-| 2 | homeWatch | Scaffold, `.gitignore` (`raw/`, `live/`, `history/`, `.env`, exports), `lib/ping-probe.js` (spawn, parse, the sequence ledger, outstanding and final records, horizon, extended sequence, restarts, unmeasured gaps), `api/health`. |
+| 2 | homeWatch | Scaffold, `.gitignore` (`raw/`, `live/`, `history/`, `.env`, exports), `bin/icmp-sender.py` (the sender), `lib/ping-probe.js` (spawn, read events, the ledger, sent and final records, horizon, restarts, unmeasured gaps), `api/health`. The sender is tested against the LAN gateway, and against a target that never answers. |
 | 3 | homeWatch | `lib/classify.js`: per-second states, reply silence, quorum, intervals, every incident type, the incident life, verdicts, the first-hop finding, late bursts. Also the replay tool with its replay-mode flag. |
 | 4 | homeWatch | `lib/store.js`: raw, minutes with histograms and classifier counts, incident journal, clip jobs, heartbeat, the writer queue, torn-line recovery. |
 | 5 | homeWatch | `lib/compact.js` and `lib/publish.js`: final minutes, day close, hours, clips, retention with clip pins, idempotent re-close, the `history/` snapshot, rebuild after restore. |
@@ -664,3 +696,15 @@ changed:
 | The compacted schema couldn't give exact worst RTT, same-second quorum counts, or clean range edges | Exact min and max RTT, known seconds, and classifier-level per-bucket counts. Fixed histogram edges. Hour-tier ranges rounded outward and disclosed. |
 | No deployable origin or LAN route; catalog before the app | One address (`APP_PUBLIC_URL` through nginx and the socket). `APP_PUBLIC_URL: '{{externalUrl}}'` in the catalog. Home Base PR moved last. The unplugged test is a release gate in both modes. |
 | Disclosure needs one contract for both formats | `lib/export.js` allowlist shared by every CSV and the PDF. Unlisted targets are anonymized. No free-text errors. Opt-ins only on exactly `=1`. Direct-request tests. Opted-in notes are exported verbatim. |
+
+**Codex round 3** asked for changes. It found the schema, export allowlist and `APP_PUBLIC_URL` fixes resolved.
+What changed:
+
+| Finding | Change |
+|---|---|
+| Restoring an **older** backup skipped the rebuild | Restore is detected by snapshot id, not by age. The restored snapshot always becomes authoritative. Replay uses the snapshot manifest's settings and first hop. Uncovered time is unknown. A durable restore marker lets a crashed rebuild resume. |
+| An interrupted publish could be backed up as a clean mix | Each publish is a whole new `snap-<id>/` (hard links plus changes) with a manifest and `COMPLETE`, switched in by atomic directory rename. Staging directories and snapshots without `COMPLETE` are ignored on restore. |
+| `ping`'s text output can't give exact send times or results | `ping` is replaced by `bin/icmp-sender.py`. It uses unprivileged ICMP sockets (the same `ping_group_range` requirement), stdlib only, and prints a JSON record per send (time and result) and per reply. Old `ping` logs go through the replay tool as replay-flagged events. |
+| The whole-second tick grid can't hold a 5.7 s silence exactly | Impairment is kept as millisecond-timestamped intervals. Quorum is found by sweeping interval endpoints. The 5 s minimum is on elapsed time. Buckets get each interval's overlap in ms. |
+| A failed rediscovery could drop the first hop mid-outage | The last validated hop is probed through silence. Rediscovery is skipped during Internet incidents. The hop is replaced only on a route change, a newly validated hop, or 7 days of failed rediscovery outside incidents. |
+| Close and clip timing conflicts | Detected close follows each type's own rule. Clip jobs run on their own timer only once finalized and due. Day close cuts no clips. |
