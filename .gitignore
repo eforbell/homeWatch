@@ -1,0 +1,11 @@
+# Runtime data (docs/plan-phase-1.md, "Storage"): never committed.
+raw/
+live/
+history/
+exports/
+.env
+node_modules
+__pycache__/
+.omc/
+.omx/
+.DS_Store

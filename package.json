@@ -1,0 +1,17 @@
+{
+  "name": "home-watch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Home network monitor: is the internet getting out, and where does it break?",
+  "license": "MIT",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test",
+    "check": "node --check server.js && node --check lib/ping-probe.js && python3 -I -m py_compile bin/icmp-sender.py"
+  }
+}
