@@ -365,3 +365,16 @@ test('an incident open longer than the look-back keeps its id and start', () => 
   const [open] = classifier.open();
   assert.ok(open.start < T0 + 101 && open.lookbackCapped);
 });
+
+test('a DNS incident spanning an Internet incident stays one incident: folded rounds still count for staleness', () => {
+  const pings = ledger({ to: 600, outcome: (t, k) => (INTERNET.includes(t) && between(k, 200, 300) ? 'lost' : 'ok') });
+  const dns = [];
+  for (let r = 0; r < 55; r += 1) {
+    const wall = T0 + 50 + r * 10;
+    const ok = !(wall > T0 + 150 && wall < T0 + 400);
+    for (const resolver of ['router', '1.1.1.1']) dns.push({ type: 'attempt', probe: 'dns', round: r, resolver, wall, ok });
+  }
+  const dnsIncidents = run([...pings, ...dns], 600).incidents.filter((i) => i.type === 'dns');
+  assert.equal(dnsIncidents.length, 1, JSON.stringify(dnsIncidents.map((i) => [i.start - T0, i.end - T0, i.interrupted])));
+  assert.equal(dnsIncidents[0].interrupted, false);
+});
