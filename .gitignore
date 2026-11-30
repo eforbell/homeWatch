@@ -3,6 +3,8 @@ raw/
 live/
 history/
 exports/
+# Hand-run logs and other local evidence kept next to the code: never committed.
+data/
 .env
 node_modules
 __pycache__/
