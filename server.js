@@ -82,6 +82,46 @@ function listenTarget(env = process.env) {
   return { host: env.HOST || '127.0.0.1', port: Number(env.PORT) || DEFAULT_PORT };
 }
 
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json; charset=utf-8' };
+const DEFAULT_FONT_SANS = 'https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&display=swap';
+const DEFAULT_FONT_MONO = 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap';
+
+// The suite's font stylesheet, from the SOVEREIGN_FONT_* settings Home Base writes (as Remind Me serves it).
+function fontsCss(env = process.env) {
+  const source = String(env.SOVEREIGN_FONT_SOURCE || 'google').trim().toLowerCase();
+  if (source === 'off') return '/* Sovereign fonts disabled via SOVEREIGN_FONT_SOURCE=off */\n';
+  const local = source === 'local';
+  const sans = (local ? env.SOVEREIGN_FONT_SANS_CSS_URL_LOCAL : env.SOVEREIGN_FONT_SANS_CSS_URL) || DEFAULT_FONT_SANS;
+  const mono = (local ? env.SOVEREIGN_FONT_MONO_CSS_URL_LOCAL : env.SOVEREIGN_FONT_MONO_CSS_URL) || DEFAULT_FONT_MONO;
+  const safe = (u) => String(u).replace(/['\\\n\r]/g, '');
+  return `/* Generated from environment */\n@import url('${safe(sans)}');\n@import url('${safe(mono)}');\n`;
+}
+
+// A file under public/ for a request path ("/" is the page), or null. Plain names only: no dot-files, no "..",
+// nothing outside public/.
+function staticFile(pathname) {
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  if (!/^[A-Za-z0-9_-]+(\.[A-Za-z0-9]+)+$/.test(rel)) return null;
+  const file = path.join(PUBLIC_DIR, rel);
+  if (path.dirname(file) !== PUBLIC_DIR || !TYPES[path.extname(file)]) return null;
+  try { return fs.statSync(file).isFile() ? file : null; } catch { return null; }
+}
+
+function sendFile(res, file) {
+  const body = fs.readFileSync(file);
+  // Never served stale: the files are small and on the LAN, and an update must reach every phone at once.
+  res.writeHead(200, { 'content-type': TYPES[path.extname(file)], 'cache-control': 'no-cache', 'content-length': body.length,
+    'x-content-type-options': 'nosniff' });
+  res.end(body);
+}
+
+function sendText(res, status, type, text) {
+  res.writeHead(status, { 'content-type': type, 'cache-control': 'public, max-age=300', 'content-length': Buffer.byteLength(text) });
+  res.end(text);
+}
+
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(text) });
@@ -105,10 +145,18 @@ function createServer({ probe, state = {}, api = null }) {
       if (state.restoring) return sendJson(res, 200, { ready: false, restoring: true });
       return sendJson(res, 200, api.status());
     }
+    const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
     if (api && pathname === '/api/history' && reading) {
-      const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
       const body = api.history({ from: num('from'), to: num('to') });
       return sendJson(res, body.error ? 400 : 200, body);
+    }
+    if (api && reading && pathname === '/api/series') return sendJson(res, 200, api.series({ hours: num('hours') }));
+    if (api && reading && pathname === '/api/heatmap') return sendJson(res, 200, api.heatmap({ days: num('days') }));
+    if (api && reading && pathname === '/api/incidents') return sendJson(res, 200, api.incidents({ days: num('days') }));
+    if (reading && pathname === '/sovereign-fonts.css') return sendText(res, 200, 'text/css; charset=utf-8', fontsCss());
+    if (reading && !pathname.startsWith('/api/')) {
+      const file = staticFile(pathname);
+      if (file) return sendFile(res, file);
     }
     return sendJson(res, 404, { error: 'not found' });
   });

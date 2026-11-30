@@ -1,0 +1,22 @@
+/* Sovereign tokens: Home Watch (signal teal) */
+:root {
+  --accent: #4FC1C9;
+  --accent-pale: rgba(79, 193, 201, 0.18);
+  --accent-wash: rgba(79, 193, 201, 0.06);
+  --accent-soft: rgba(79, 193, 201, 0.12);
+  --accent-soft-strong: rgba(79, 193, 201, 0.2);
+  --accent-border-soft: rgba(79, 193, 201, 0.32);
+  --accent-solid: #23868E;
+  --accent-solid-ink: #FFFFFF;
+}
+
+:root[data-theme="light"] {
+  --accent: #1F7F86;
+  --accent-pale: rgba(31, 127, 134, 0.14);
+  --accent-wash: rgba(31, 127, 134, 0.05);
+  --accent-soft: rgba(31, 127, 134, 0.1);
+  --accent-soft-strong: rgba(31, 127, 134, 0.18);
+  --accent-border-soft: rgba(31, 127, 134, 0.3);
+  --accent-solid: #1F7F86;
+  --accent-solid-ink: #FFFFFF;
+}

@@ -1,0 +1,317 @@
+'use strict';
+
+// Home Watch page: the household answer every 2 s, the strips, heatmap and incidents every minute. Every request
+// is relative, so the page works under its mount path (/watch/). Data only ever reaches the DOM as text.
+
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const SVG = 'http://www.w3.org/2000/svg';
+  let timezone = undefined;
+  let hours = 24;
+
+  const LABELS = { 'lan-gateway': 'Router', 'isp-first-hop': 'ISP first hop', dns: 'DNS', web: 'Websites' };
+  const VERDICTS = {
+    home_network: 'Home network', beyond_router: 'Beyond the router', locality_undetermined: 'Locality undetermined',
+    one_provider: 'One provider', dns: 'DNS', router_dns: 'Router DNS', web: 'Websites', slow: 'Slow',
+  };
+  const FIRST_HOP = {
+    also_silent: 'ISP first hop also silent', also_delayed: 'ISP first hop also delayed', answering: 'ISP first hop answering',
+    undetermined: 'ISP first hop: undetermined',
+  };
+
+  function el(tag, attrs = {}, text) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') node.className = v;
+      else node.setAttribute(k, v);
+    }
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function svg(tag, attrs = {}) {
+    const node = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  const timeFmt = () => new Intl.DateTimeFormat('en-US', { timeZone: timezone, hour: 'numeric', minute: '2-digit' });
+  const dayFmt = () => new Intl.DateTimeFormat('en-US', { timeZone: timezone, weekday: 'short', month: 'short', day: 'numeric' });
+  const clock = (t) => timeFmt().format(new Date(t * 1000)).replace(' AM', ' am').replace(' PM', ' pm');
+  const when = (t) => `${dayFmt().format(new Date(t * 1000))}, ${clock(t)}`;
+  function ms(x) {
+    if (x == null) return '—';
+    if (x >= 1000) return `${(x / 1000).toFixed(x >= 10000 ? 0 : 1)} s`;
+    return `${x >= 10 ? Math.round(x) : x.toFixed(1)} ms`;
+  }
+  function secs(s) {
+    if (s == null) return '';
+    const r = Math.round(s);
+    return r < 90 ? `${r} s` : `${Math.round(r / 60)} min`;
+  }
+
+  async function getJson(url) {
+    const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`${url}: ${res.status}`);
+    return res.json();
+  }
+
+  // ── The answer and the tiles ─────────────────────────────────────────────────────────────────────────
+  function renderStatus(body) {
+    if (!body.ready) {
+      $('headline').textContent = body.restoring ? 'Restoring' : 'Checking…';
+      $('sentence').textContent = body.restoring ? 'Home Watch is rebuilding its history after a restore.' : 'Home Watch is starting up.';
+      return;
+    }
+    timezone = body.timezone;
+    const s = body.status;
+    $('answer').className = `answer tone-${s.tone}`;
+    $('headline').textContent = s.headline;
+    $('sentence').textContent = s.sentence;
+    const tech = [];
+    if (s.technical) {
+      tech.push(`${VERDICTS[s.technical.verdict] || s.technical.verdict} since ${clock(s.technical.since)}`);
+      if (s.technical.firstHop) tech.push(FIRST_HOP[s.technical.firstHop] || s.technical.firstHop);
+    }
+    $('technical').textContent = tech.join(' · ');
+
+    const tiles = $('tiles');
+    tiles.replaceChildren(...body.tiles.map(tile));
+    const n = body.outstanding;
+    $('updated').textContent = `Updated ${clock(body.generatedAt)}${n ? ` · ${n} ${n === 1 ? 'reply' : 'replies'} awaited` : ''}`;
+  }
+
+  function tile(t) {
+    const node = el('div', { class: 'tile' });
+    const name = LABELS[t.label] || t.label;
+    node.append(el('div', { class: 'tile-label', title: t.address || name }, t.address && t.kind !== 'internet' ? `${name} · ${t.address}` : name));
+    let value;
+    let sub;
+    if (t.kind === 'dns' || t.kind === 'web') {
+      value = !t.measuring ? '—' : t.status === 'ok' ? 'OK' : t.status === 'router_fail' ? 'Router failing' : 'Failing';
+      sub = t.ageS != null ? `checked ${secs(t.ageS)} ago` : 'not checked yet';
+      if (t.measuring && t.status !== 'ok') node.classList.add('is-bad');
+      if (!t.measuring) node.classList.add('is-off');
+      node.append(el('div', { class: 'tile-value' }, value), el('div', { class: 'tile-sub' }, sub));
+      return node;
+    }
+    if (!t.measuring) {
+      value = 'not measured';
+      node.classList.add('is-off');
+    } else if (t.silentS != null && t.silentS >= 2) {
+      value = `silent ${secs(t.silentS)}`;
+      node.classList.add('is-bad');
+    } else {
+      value = ms(t.lastRttMs);
+      if (t.lastRttMs > (t.kind === 'gateway' ? 50 : 500)) node.classList.add('is-warn');
+    }
+    sub = t.lossLastMinute == null ? '' : `${(t.lossLastMinute * 100).toFixed(t.lossLastMinute && t.lossLastMinute < 0.1 ? 1 : 0)}% lost, last minute`;
+    node.append(el('div', { class: 'tile-value' }, value), el('div', { class: 'tile-sub' }, sub), spark(t.spark || [], t.kind));
+    return node;
+  }
+
+  // 30 bars, 10 s each: height on a log scale (1 ms to 60 s); red where a reply was lost, gray where unmeasured.
+  function spark(points, kind) {
+    const W = 120;
+    const H = 26;
+    const node = svg('svg', { class: 'spark', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    const bw = W / Math.max(points.length, 1);
+    const slow = kind === 'gateway' ? 50 : 500;
+    points.forEach((p, i) => {
+      let cls = 'ok';
+      let h;
+      if (!p.known) { cls = 'none'; h = 3; }
+      else if (p.lost) { cls = 'lost'; h = H; }
+      else if (p.maxMs == null) { cls = 'none'; h = 3; }
+      else {
+        h = Math.max(2, Math.min(H, (Math.log10(Math.max(p.maxMs, 1)) / Math.log10(60000)) * H));
+        if (p.maxMs > slow) cls = 'slow';
+      }
+      node.append(svg('rect', { class: cls, x: (i * bw + 0.5).toFixed(2), y: (H - h).toFixed(2), width: Math.max(bw - 1, 0.5).toFixed(2), height: h.toFixed(2), rx: 1 }));
+    });
+    return node;
+  }
+
+  // ── The latency strip ────────────────────────────────────────────────────────────────────────────────
+  function renderStrip(body) {
+    const W = 600;
+    const H = 160;
+    const pad = { l: 34, r: 6, t: 8, b: 18 };
+    const node = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' });
+    const x = (t) => pad.l + ((t - body.from) / (body.to - body.from)) * (W - pad.l - pad.r);
+    const maxMs = 60000;
+    const y = (v) => pad.t + (1 - Math.log10(Math.max(v, 1)) / Math.log10(maxMs)) * (H - pad.t - pad.b);
+    for (const v of [1, 10, 100, 1000, 10000]) {
+      node.append(svg('line', { class: 'grid', x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v) }));
+      const label = svg('text', { class: 'axis', x: pad.l - 4, y: y(v) + 3, 'text-anchor': 'end' });
+      label.textContent = v >= 1000 ? `${v / 1000}s` : `${v}ms`;
+      node.append(label);
+    }
+    const byT = new Map(body.points.map((p) => [p.t, p]));
+    const step = 60;
+    // The line breaks wherever nothing was measured.
+    const segments = [];
+    let current = [];
+    for (let t = Math.ceil(body.from / step) * step; t < body.to; t += step) {
+      const p = byT.get(t);
+      const x0 = x(t);
+      const w = Math.max(x(t + step) - x0, 0.6);
+      if (!p || p.knownS < 1) {
+        node.append(svg('rect', { class: 'gap', x: x0, y: pad.t, width: w, height: H - pad.t - pad.b }));
+        if (current.length) segments.push(current);
+        current = [];
+        continue;
+      }
+      if (p.impairedS > 0) {
+        const share = Math.min(1, p.impairedS / 60);
+        node.append(svg('rect', { class: 'stall', x: x0, y: pad.t, width: w, height: (H - pad.t - pad.b), opacity: (0.25 + 0.75 * share).toFixed(2) }));
+      }
+      if (p.p95Ms != null) current.push(`${(x0 + w / 2).toFixed(1)},${y(p.p95Ms).toFixed(1)}`);
+    }
+    if (current.length) segments.push(current);
+    node.append(svg('path', { class: 'line', d: segments.map((seg) => `M${seg.join('L')}`).join(' ') }));
+    const ticks = hours <= 1 ? 4 : 6;
+    for (let i = 0; i <= ticks; i += 1) {
+      const t = body.from + ((body.to - body.from) * i) / ticks;
+      const label = svg('text', { class: 'axis', x: Math.min(Math.max(x(t), pad.l + 14), W - 20), y: H - 4, 'text-anchor': 'middle' });
+      label.textContent = clock(t);
+      node.append(label);
+    }
+    $('strip').replaceChildren(node);
+  }
+
+  // ── The heatmap ──────────────────────────────────────────────────────────────────────────────────────
+  function renderHeatmap(body) {
+    const table = el('table');
+    const head = el('tr');
+    head.append(el('th'));
+    for (let h = 0; h < 24; h += 1) head.append(el('th', {}, h % 6 === 0 ? String(h) : ''));
+    const thead = el('thead');
+    thead.append(head);
+    table.append(thead);
+    const tbody = el('tbody');
+    const maxMin = Math.max(1, ...body.days.flatMap((d) => d.hours.map((h) => h.impairedMin)));
+    for (const day of body.days.slice(-14)) {
+      const row = el('tr');
+      const [yy, mm, dd] = day.day.split('-').map(Number);
+      row.append(el('th', {}, new Date(Date.UTC(yy, mm - 1, dd, 12)).toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', timeZone: 'UTC' })));
+      day.hours.forEach((h, hour) => {
+        const cell = el('td', { class: 'cell', title: `${hour}:00 — ${h.knownMin ? `${h.impairedMin} stall minute${h.impairedMin === 1 ? '' : 's'}` : 'not measured'}` });
+        if (!h.knownMin) cell.style.opacity = '0.25';
+        else if (h.impairedMin > 0) cell.style.background = `color-mix(in srgb, var(--bad) ${Math.round(20 + 80 * Math.min(1, h.impairedMin / maxMin))}%, var(--border-subtle))`;
+        row.append(cell);
+      });
+      tbody.append(row);
+    }
+    table.append(tbody);
+    $('heatmap').replaceChildren(body.days.length ? table : el('p', { class: 'fine' }, 'Nothing measured yet.'));
+  }
+
+  // ── Incidents ────────────────────────────────────────────────────────────────────────────────────────
+  function renderIncidents(body) {
+    const list = body.incidents;
+    if (!list.length) {
+      $('incidents').replaceChildren(el('p', { class: 'fine' }, 'No incidents in the last 7 days.'));
+      return;
+    }
+    // The newest 15; the rest behind one tap (a phone shouldn't scroll through a week of stalls to reach the end).
+    const first = list.slice(0, 15).map(incident);
+    if (list.length <= 15 || showAll) {
+      $('incidents').replaceChildren(...(showAll ? list.map(incident) : first));
+      return;
+    }
+    const more = el('button', { type: 'button', class: 'more' }, `Show all ${list.length}`);
+    more.addEventListener('click', () => { showAll = true; renderIncidents(body); });
+    $('incidents').replaceChildren(...first, more);
+  }
+  let showAll = false;
+
+  function incident(inc) {
+    const node = el('div', { class: 'incident' });
+    const button = el('button', { type: 'button', 'aria-expanded': 'false' });
+    const open = inc.closedAt == null;
+    button.append(
+      el('span', { class: 'incident-when' }, `${when(inc.start)}${open ? ' · ongoing' : ''}`),
+      el('span', { class: 'incident-len' }, inc.impairedS != null ? `${secs(inc.impairedS)} of ${secs(inc.spanS)}` : secs(inc.spanS)),
+    );
+    const chips = el('span', { class: 'chips' });
+    const tone = inc.type === 'internet' ? (inc.verdict === 'home_network' ? 'warn' : 'bad') : 'warn';
+    chips.append(el('span', { class: `chip-s ${tone}` }, VERDICTS[inc.verdict] || inc.verdict));
+    // "Undetermined" because there was no first hop to compare says nothing: only real findings get a chip.
+    if (inc.firstHop?.finding && inc.firstHop.reason !== 'no_first_hop') chips.append(el('span', { class: 'chip-s info' }, FIRST_HOP[inc.firstHop.finding] || inc.firstHop.finding));
+    if (inc.lateBursts?.length) chips.append(el('span', { class: 'chip-s' }, `held replies up to ${ms(Math.max(...inc.lateBursts.map((b) => b.maxRttMs)))}`));
+    if (inc.target) chips.append(el('span', { class: 'chip-s' }, inc.target));
+    if (inc.status === 'closed_at_restart' || inc.closedAtRestart) chips.append(el('span', { class: 'chip-s' }, 'ended at a restart'));
+    if (inc.rebuilt) chips.append(el('span', { class: 'chip-s' }, 'rebuilt after restore'));
+    button.append(chips);
+    const detail = el('div', { class: 'incident-detail hidden' });
+    button.addEventListener('click', () => {
+      const show = detail.classList.contains('hidden');
+      if (show && !detail.childElementCount) detail.append(...details(inc));
+      detail.classList.toggle('hidden', !show);
+      button.setAttribute('aria-expanded', String(show));
+    });
+    node.append(button, detail);
+    return node;
+  }
+
+  function details(inc) {
+    const out = [];
+    if (inc.firstHop?.evidence?.impairedS && Number.isFinite(inc.firstHop.evidence.knownS)) {
+      const e = inc.firstHop.evidence;
+      out.push(el('p', {}, `ISP first hop: measured for ${Math.round(e.knownS)} of ${Math.round(e.impairedS)} s; lost ${Math.round(e.lostS)} s, late ${Math.round(e.lateS)} s, answering ${Math.round(e.okS)} s. In the 10 minutes before: ${Math.round(e.baselineOkS)} of ${Math.round(e.baselineKnownS)} s answered.`));
+    }
+    if (inc.probes) {
+      const table = el('table');
+      const head = el('tr');
+      for (const h of ['', 'sent', 'on time', 'late', 'lost', 'worst']) head.append(el('th', {}, h));
+      table.append(head);
+      for (const [label, p] of Object.entries(inc.probes)) {
+        const row = el('tr');
+        row.append(el('td', {}, LABELS[label] || label));
+        for (const v of [p.sent, p.on_time, p.late, p.lost, ms(p.worstRttMs)]) row.append(el('td', {}, String(v)));
+        table.append(row);
+      }
+      out.push(table);
+    }
+    if (!out.length) out.push(el('p', {}, inc.steps?.length ? `Failing step: ${inc.steps.join(', ')}` : 'No further detail.'));
+    return out;
+  }
+
+  // ── Refresh ──────────────────────────────────────────────────────────────────────────────────────────
+  async function refreshStatus() {
+    try { renderStatus(await getJson('api/status')); } catch (error) {
+      $('answer').className = 'answer tone-unknown';
+      $('headline').textContent = "Can't reach Home Watch";
+      $('sentence').textContent = 'The page lost contact with Home Watch. It will keep trying.';
+    }
+  }
+  async function refreshSlow() {
+    try {
+      const [series, heat, incidents] = await Promise.all([getJson(`api/series?hours=${hours}`), getJson('api/heatmap?days=14'), getJson('api/incidents?days=7')]);
+      timezone = timezone || series.timezone;
+      renderStrip(series);
+      renderHeatmap(heat);
+      renderIncidents(incidents);
+    } catch (error) {
+      console.warn('Home Watch: refreshing the charts failed; the next pass will try again.', error);
+    }
+  }
+
+  document.querySelectorAll('.segmented button').forEach((b) => b.addEventListener('click', () => {
+    hours = Number(b.dataset.hours);
+    document.querySelectorAll('.segmented button').forEach((o) => o.setAttribute('aria-selected', String(o === b)));
+    getJson(`api/series?hours=${hours}`).then(renderStrip).catch(() => {});
+  }));
+
+  let fast = null;
+  let slow = null;
+  function start() {
+    refreshStatus();
+    refreshSlow();
+    fast = setInterval(refreshStatus, 2000);
+    slow = setInterval(refreshSlow, 60000);
+  }
+  function stop() { clearInterval(fast); clearInterval(slow); }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else start(); });
+  start();
+}());
