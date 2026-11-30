@@ -16,6 +16,8 @@ const { createCompactor } = require('./lib/compact');
 const { createDnsProbe, createWebProbe } = require('./lib/dns-web');
 const { createFirstHop } = require('./lib/first-hop');
 const { createPublisher } = require('./lib/publish');
+const { createApi } = require('./lib/api');
+const { createStatusTracker } = require('./lib/status');
 const { createPingProbe } = require('./lib/ping-probe');
 const { createStore } = require('./lib/store');
 
@@ -89,13 +91,24 @@ function sendJson(res, status, body) {
 // /api/health is open (Home Base probes it over the socket without identity) and minimal: whether the
 // collector is running, never addresses or verdicts. It is healthy whatever the WAN is doing, and while a
 // restore is being rebuilt (state.restoring): the app is working, and Home Base's restore waits for readiness.
-function createServer({ probe, state = {} }) {
+// api (lib/api.js): status() and history({ from, to }) for the page.
+function createServer({ probe, state = {}, api = null }) {
   return http.createServer((req, res) => {
-    const { pathname } = new URL(req.url, 'http://home-watch.invalid');
-    if (pathname === '/api/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
+    const reading = req.method === 'GET' || req.method === 'HEAD';
+    if (pathname === '/api/health' && reading) {
       const collector = probe.health();
       if (state.restoring) return sendJson(res, 200, { ok: true, restoring: true, collector });
       return sendJson(res, collector.alive ? 200 : 503, { ok: collector.alive, collector });
+    }
+    if (api && pathname === '/api/status' && reading) {
+      if (state.restoring) return sendJson(res, 200, { ready: false, restoring: true });
+      return sendJson(res, 200, api.status());
+    }
+    if (api && pathname === '/api/history' && reading) {
+      const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
+      const body = api.history({ from: num('from'), to: num('to') });
+      return sendJson(res, body.error ? 400 : 200, body);
     }
     return sendJson(res, 404, { error: 'not found' });
   });
@@ -231,7 +244,10 @@ async function main() {
       console.log(`[home-watch] ISP first hop: ${address ? 'found' : 'none'}`);
     },
   });
-  const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }), onEvent: (e) => {
+  const tracker = createStatusTracker({ settings: DEFAULT_SETTINGS, internet, gateway: 'lan-gateway' });
+  let api = null;
+  const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }),
+    onEvaluate: (result, at) => tracker.update(result, at, { lastProblem: api ? api.lastProblem() : null }), onEvent: (e) => {
     // An Internet incident is finalized (every send in it resolved, so a sender restart for a new hop can't
     // erase its end): look again for the first hop. Only Internet incidents: they are what the hop explains.
     if (e.event === 'finalized' && e.incident?.type === 'internet') track(firstHop.discover('incident_closed').catch(() => {}));
@@ -251,8 +267,9 @@ async function main() {
     else if (process.env.HOME_WATCH_LOG_RECORDS === '1') console.log(JSON.stringify(rec));
   });
 
+  api = createApi({ collector, tracker, store, probe, timezone });
   const state = { restoring: false };
-  const server = createServer({ probe, state });
+  const server = createServer({ probe, state, api });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;

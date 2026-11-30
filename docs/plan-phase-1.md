@@ -132,7 +132,7 @@ ICMP socket API. It uses the standard library only and is run with `python3 -I`.
   - a **tick** every second, even when nothing else happened, so a stalled sender is noticed within 3 s.
 - **Sequences** are the sender's own 32-bit counter per target; the low 16 bits go on the wire. A reply is matched
   to the outstanding send with the same low 16 bits. That match can't be ambiguous: the wire number takes 65,536 s
-  (about 18 h) to wrap, against a 90 s horizon. Duplicate replies are counted but never change an outcome.
+  (about 18 h) to wrap, against a 120 s horizon. Duplicate replies are counted but never change an outcome.
 
 The Node process reads these lines and keeps the ledger:
 
@@ -142,7 +142,8 @@ The Node process reads these lines and keeps the ledger:
   - **lost:** no reply by the horizon;
   - **error:** the send itself failed. It counts as impairment, because a packet that can't leave is a failure.
 - **Outstanding** is provisional. A sent packet with no reply yet is shown live as a gap, not as loss.
-- **The finalization horizon is 90 s** (`FINALIZE_HORIZON_S`). The worst reply seen so far was 55 s. Until a
+- **The finalization horizon is 120 s** (`horizonS`). The worst reply seen so far was 76 s (Nov 30); it was 90 s
+  until that showed the margin was thin. Until a
   packet's outcome is final, the minute that holds it stays open; see Storage.
 - **Raw records are written twice:** a `sent` record when the send line arrives, then a `final` record. After a crash
   or restart, any `sent` with no `final` becomes **unmeasured**. Its reply can no longer be seen, so the packet is
@@ -172,7 +173,7 @@ at any moment, in one of these states:
     that target. It counts from the last reply's arrival. It then grows with measured time until a reply arrives or
     measurement stops. The second reply isn't needed to know a silence happened.
 
-    Because a silence reaches back at most 2 s before the moment it's known, and minutes stay open for the 90 s
+    Because a silence reaches back at most 2 s before the moment it's known, and minutes stay open for the 120 s
     horizon, a silence never revises a sealed minute. Time the sender wasn't running is cut out as unmeasured.
 
   Reply silence matches the report script's measure: the gap between replies arriving, measured to the
@@ -224,7 +225,7 @@ at any moment, in one of these states:
 Closing an incident on the page and recording it for good happen at different times:
 
 1. **Detected close:** by the type's own closing rule (the table above). The page shows the incident as ended.
-2. **Finalized:** once the horizon (90 s) has passed for the last packet inside the incident. Its counts are
+2. **Finalized:** once the horizon (120 s) has passed for the last packet inside the incident. Its counts are
    recomputed from final outcomes. A late reply can turn a "lost" into a "late," but both are impaired, so the
    interval itself never changes. Only now does the journal record the incident as closed.
 3. **Clipped:** at the incident end + 10 minutes + the horizon, so the clip's 10-minute tail is complete and
@@ -290,8 +291,8 @@ supporting probes have gone unknown doesn't qualify for its row. **The first row
 
 | Status | Evidence needed | What the page says (examples) |
 |---|---|---|
-| **Home network problem** | An open Home network incident, with the gateway's state fresh, and one of two cases. **Silent:** the gateway in a live reply silence, and **no** internet target replying: every known internet target silent, at least 2 of them. **Slow:** the gateway answering, but late. A silent gateway while any internet reply still arrives is the router ignoring pings, not a home network problem, so this row doesn't apply and the rows below decide. | Silent: "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." Slow: "The connection to our router is very slow, so the internet will seem slow or broken too. Started about 3:42 pm." |
-| **Down** | An open Internet incident, with at least 2 internet targets in a **live reply silence** (no reply arriving at all) for the last 5 s. This uses the live silence signal, not "lost," which is only final after the 90 s horizon. | Beyond the router: "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." Locality undetermined: "The internet is down. It seems to have started at 3:42 pm. Home Watch can't tell yet whether it's our network or past it." |
+| **Home network problem** | An open Internet incident, with the gateway's state fresh, and one of two cases. **Silent:** the gateway in a live reply silence, and **no** internet target replying: every known internet target silent, at least 2 of them. **Slow:** the gateway answering, but late. A silent gateway while any internet reply still arrives is the router ignoring pings, not a home network problem, so this row doesn't apply and the rows below decide. | Silent: "Our home network can't reach the router, so Home Watch can't check the internet past it. Started about 3:42 pm." Slow: "The connection to our router is very slow, so the internet will seem slow or broken too. Started about 3:42 pm." |
+| **Down** | An open Internet incident, with at least 2 internet targets in a **live reply silence** (no reply arriving at all) for the last **30 s**. Shorter stalls are "stalling now" under Unreliable: two days of real data had 91 stalls of 5 s or more that nobody in the household noticed, so a 5 s threshold would have said "down" for most of them. This uses the live silence signal, not "lost," which is only final after the 120 s horizon. | Beyond the router: "The internet is down. It seems to have started at 3:42 pm, 12 minutes ago. Our home network is fine: the problem is past our router." Locality undetermined: "The internet is down. It seems to have started at 3:42 pm. Home Watch can't tell yet whether it's our network or past it." |
 | **Websites not loading** | An open DNS or Router DNS incident whose **latest** DNS attempt failed and is fresh; or an open Web incident whose **latest** Web attempt failed and is fresh, **with** fresh, working pings and DNS. After the first success, the row stops matching, even while the incident waits for its second success to close. That's what lets the Web sentence claim "connected" and "lookups work." | DNS: "Connected, but looking up website names is failing, so most websites won't load. Started at 3:42 pm." Router DNS: "Connected, but the router's name lookups are failing. Devices using other DNS may still work." Web: "Connected, and name lookups work, but secure websites aren't loading. Started at 3:42 pm." |
 | **Unreliable** | An active Unreliable run (below) | Stalling now: "The internet is stalling right now: replies are taking 12 s. It seems to have started at 3:42 pm." Otherwise: "The internet is unreliable since 3:42 pm. It keeps stalling: 4 times in the last 15 minutes, the longest 32 s. Some replies took over 30 s." |
 | **Slow** | An open Slow period | "The internet is working, but slow. Replies take about 1.2 s (usually 25 ms)." |
@@ -318,12 +319,15 @@ first trigger catches every one the rows above don't. With the quorum unknown, i
 
 - A **run** starts with the first trigger. Its "since" is the earliest start among its triggers.
 - It stays active, and the row keeps matching, until **15 minutes of measured quiet**: the internet quorum known and
-  no trigger firing for that whole time.
+  no **fresh** activity for that whole time. Fresh activity is an open stall, quorum impairment, or a reply over the
+  degraded threshold arriving. The windowed triggers (2 stalls in 15 minutes, the 5% loss share) start a run but don't
+  keep it going; otherwise a run would last until their windows emptied plus another 15 minutes, about half an hour
+  after a single pair of stalls. Triggers from before a run ended never start the next one.
 - Unknown time pauses that count; it never adds to it. A sender gap can't end a run by letting its triggers age out.
 - **Whenever the internet quorum is unknown, Unreliable never shows**, whichever triggers are still inside their
   window. The page shows Not measuring, and the run is kept.
-- When the run ends, "Steady again since" is the **first measured moment after the last trigger cleared**. If a
-  trigger expired during a sender gap, that is when measurement resumed, never a time inside the gap.
+- When the run ends, "Steady again since" is the **first measured moment after the last fresh activity**. If that
+  activity ended during a sender gap, it is when measurement resumed, never a time inside the gap.
 
 - **"Seems to have started."** Start times are the first impaired moment, not the moment of detection. The page says
   "seems to" because the first seconds are confirmed only after the fact.
@@ -379,7 +383,7 @@ Exact counts, plus a mergeable histogram so that long-range percentiles stay hon
   - the counts: sent, on time, late, lost, error, unmeasured, known seconds, impaired seconds, slow seconds;
   - the exact `minRtt` and `maxRtt`, since a histogram can't recover the true worst;
   - `hist`: replies (on time plus late) per fixed RTT bucket, sparse. There are 48 log-spaced buckets with fixed,
-    documented edges from 0.1 ms to the 90 s horizon; the last bucket is open-ended. Percentiles report the bucket's
+    documented edges from 0.1 ms to 90 s; the last bucket is open-ended. Percentiles report the bucket's
     upper edge.
 - **Per bucket, from the classifier:** quorum-impaired seconds, quorum-known seconds, and seconds per verdict.
   Per-probe counts can't show that two providers failed in the **same** second, so these come straight from the
@@ -407,7 +411,7 @@ full detail.**
 | Hours | Forever | about 6 MB/year | Month-by-month, time-of-day, before and after a note |
 | Incidents, events, notes | Forever | small | Everything |
 
-- **A minute is written once it's final:** after the horizon (90 s) has passed for its last packet. A 55-second reply
+- **A minute is written once it's final:** after the horizon (120 s) has passed for its last packet. A 55-second reply
   therefore lands in its own minute, never revises a written one, and never reopens a closed day. Until then the
   live page reads the open minutes from memory.
 - **Closing a day** happens at 00:05 household time plus the horizon. It runs in this order, and each step is safe
