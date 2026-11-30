@@ -117,3 +117,13 @@ test('a pinned hop is used only once it has answered at TTL 2 on the current rou
   assert.equal(hop.current().address, '198.51.100.193', 'suspended on the new route until it validates there');
   assert.throws(() => hop.setPin('isp.example'), /IPv4/);
 });
+
+test('a failed route read is not a route change: the hop is kept', async () => {
+  const { state, changes, hop } = scenario();
+  await hop.discover('start');
+  state.route = null;
+  assert.equal((await hop.discover('hourly')).reason, 'route_unreadable');
+  assert.equal(await hop.checkRoute(), null);
+  assert.equal(hop.current().address, '198.51.100.193');
+  assert.deepEqual(changes, ['198.51.100.193']);
+});

@@ -222,8 +222,9 @@ async function main() {
     },
   });
   const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }), onEvent: (e) => {
-    // An Internet incident has closed: look again for the first hop (skipped while one is open).
-    if (e.event === 'closed' && e.incident?.type === 'internet') firstHop.discover('incident_closed').catch(() => {});
+    // An Internet incident is finalized (every send in it resolved, so a sender restart for a new hop can't
+    // erase its end): look again for the first hop.
+    if (e.event === 'finalized' && e.incident?.type === 'internet') firstHop.discover('incident_closed').catch(() => {});
   } });
   const dnsProbe = createDnsProbe({ routerAddress: gatewayAddress, record });
   const webProbe = createWebProbe({ record });
