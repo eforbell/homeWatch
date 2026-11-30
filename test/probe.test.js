@@ -499,3 +499,18 @@ test('setTargets restarts the sender with the new list at once; the same list is
   await feed(h.child(), start(1010, 9));
   assert.equal(h.of('unmeasured')[0].reason, 'targets_changed');
 });
+
+test('a first hop answering again as before stays out of the events file', async () => {
+  const { createStore } = require('../lib/store');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-probe-'));
+  try {
+    const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+    store.appendRaw({ type: 'first_hop', wall: 1800000000, address: '198.51.100.193', route: 'r', reason: 'discovered' });
+    store.appendRaw({ type: 'first_hop', wall: 1800003600, address: '198.51.100.193', route: 'r', reason: 'revalidated' });
+    await store.close();
+    assert.deepEqual(store.readEvents().map((e) => e.reason), ['discovered']);
+    assert.equal(store.readRaw(1799999999, 1800003601).filter((r) => r.type === 'first_hop').length, 2, 'both stay in the raw context');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

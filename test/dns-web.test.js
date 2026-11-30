@@ -66,6 +66,7 @@ test('a web request: the expected status succeeds; others fail at the step they 
     if (req.url === '/204') { res.writeHead(204); res.end(); }
     else if (req.url === '/500') { res.writeHead(500); res.end('no'); }
     else if (req.url === '/big') { res.writeHead(200); res.end('x'.repeat(10000)); }
+    else if (req.url === '/wide') { res.writeHead(200); res.end('€'.repeat(2000)); } // 2000 characters, 6000 bytes
     else if (req.url === '/hang') { /* never answers */ }
     else { res.writeHead(200); res.end('fl=1\nip=203.0.113.7\nts=1\n'); }
   });
@@ -77,6 +78,7 @@ test('a web request: the expected status succeeds; others fail at the step they 
     assert.equal(egressFrom(trace.body), '203.0.113.7');
     assert.deepEqual(pick(await fetchOnce(`${base}/500`, { expect: [200] })), { ok: false, step: 'http', code: 'HTTP_500' });
     assert.deepEqual(pick(await fetchOnce(`${base}/big`, { expect: [200] })), { ok: false, step: 'http', code: 'EBODYTOOLARGE' });
+    assert.deepEqual(pick(await fetchOnce(`${base}/wide`, { expect: [200] })), { ok: false, step: 'http', code: 'EBODYTOOLARGE' }, 'the cap is in bytes');
     assert.deepEqual(pick(await fetchOnce(`${base}/hang`, { expect: [200], timeoutMs: 300 })), { ok: false, step: 'http', code: 'ETIMEOUT' });
   } finally {
     server.close();
@@ -106,4 +108,15 @@ test('the web probe records each endpoint and the egress address only when it ch
   assert.equal(attempts.length, 6);
   assert.deepEqual(attempts.slice(0, 2).map((r) => [r.endpoint, r.ok, r.step ?? null]), [['cloudflare', true, null], ['google', false, 'tls']]);
   assert.deepEqual(records.filter((r) => r.type === 'egress').map((r) => [r.ip, r.previous]), [['203.0.113.7', null], ['203.0.113.8', '203.0.113.7']]);
+});
+
+test('after a restart, the egress address last recorded is not a change', async () => {
+  const records = [];
+  const probe = createWebProbe({
+    initialEgress: '203.0.113.7',
+    record: (r) => records.push(r),
+    fetch: async () => ({ ok: true, ms: 1, status: 200, body: 'ip=203.0.113.7\n' }),
+  });
+  await probe.runRound();
+  assert.equal(records.filter((r) => r.type === 'egress').length, 0);
 });

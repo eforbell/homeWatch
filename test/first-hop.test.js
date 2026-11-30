@@ -100,7 +100,7 @@ test('checkRoute rediscovers only when the default route changed', async () => {
   state.route = 'via 192.168.1.254 dev eno1';
   state.trace = TRACEPATH.replace(/192\.168\.1\.1 /g, '192.168.1.254 ');
   const result = await hop.checkRoute();
-  assert.ok(result);
+  assert.equal(result.address, '198.51.100.193', 'TTL 1 is checked against the new route\'s router');
 });
 
 test('a pinned hop is used only once it has answered at TTL 2 on the current route; a new route suspends it', async () => {
@@ -126,4 +126,47 @@ test('a failed route read is not a route change: the hop is kept', async () => {
   assert.equal(await hop.checkRoute(), null);
   assert.equal(hop.current().address, '198.51.100.193');
   assert.deepEqual(changes, ['198.51.100.193']);
+});
+
+test('a route change restarts the sender once: straight to the new hop, or dropped if none answers', async () => {
+  const { state, changes, hop } = scenario();
+  await hop.discover('start');
+  state.route = 'via 192.168.1.1 dev eno2';
+  state.trace = TRACEPATH.replace('198.51.100.193', '198.51.100.9');
+  await hop.discover('route_change');
+  assert.deepEqual(changes, ['198.51.100.193', '198.51.100.9'], 'never a null in between');
+  state.route = 'via 192.168.1.1 dev eno3';
+  state.trace = TRACEROUTE_SILENT;
+  await hop.discover('route_change');
+  assert.deepEqual(changes, ['198.51.100.193', '198.51.100.9', null], 'not kept through silence on a new route');
+});
+
+test('a pin must answer again after the route goes away and back', async () => {
+  const { state, hop } = scenario({ pin: '198.51.100.7' });
+  state.trace = TRACEPATH.replace('198.51.100.193', '198.51.100.7');
+  await hop.discover('start');
+  assert.equal(hop.current().address, '198.51.100.7');
+  state.route = 'via 192.168.1.1 dev eno2';
+  state.trace = TRACEPATH;
+  await hop.discover('route_change');
+  state.route = 'via 192.168.1.1 dev eno1';
+  await hop.discover('route_change');
+  assert.equal(hop.current().address, '198.51.100.193', 'its earlier answers on this route no longer count');
+});
+
+test('a restart keeps the hop it had: probed from the start, kept through silence, no change reported', async () => {
+  const records = [];
+  const changes = [];
+  const hop = createFirstHop({
+    gateway: '192.168.1.1',
+    initial: { address: '198.51.100.193', route: 'via 192.168.1.1 dev eno1' },
+    trace: async () => TRACEROUTE_SILENT,
+    readRoute: async () => 'via 192.168.1.1 dev eno1',
+    record: (r) => records.push(r),
+    onChange: (a) => changes.push(a),
+  });
+  assert.equal(hop.current().address, '198.51.100.193');
+  await hop.discover('start');
+  assert.equal(hop.current().address, '198.51.100.193');
+  assert.deepEqual(changes, []);
 });

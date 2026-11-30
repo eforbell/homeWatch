@@ -201,33 +201,41 @@ function storeConfig(env = process.env) {
 async function main() {
   loadEnvFile();
   const targets = probeTargets();
-  const probe = createPingProbe({ targets, python: process.env.PYTHON || 'python3' });
   const { dir, timezone, node } = storeConfig();
   const store = createStore({ dir, timezone, node });
+  // What the last run knew: its first hop (probed from the start again) and egress address.
+  const lastEvent = (type) => store.readEvents().filter((e) => e.type === type).pop() || null;
+  const lastHop = lastEvent('first_hop');
+  const lastEgress = lastEvent('egress');
+  const withHop = (address) => (address ? [...targets, { label: 'isp-first-hop', address }] : targets);
+  const probe = createPingProbe({ targets: withHop(lastHop?.address), python: process.env.PYTHON || 'python3' });
   const internet = targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
   const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
   const config = { node, targets: { gateway, firstHop: 'isp-first-hop', internet }, settings: DEFAULT_SETTINGS };
   const gatewayAddress = targets.find((t) => t.label === 'lan-gateway')?.address ?? null;
+  // Discovery passes in flight (and later the upkeep passes): shutdown waits for them before closing the store.
+  const running = new Set();
+  const track = (promise) => { running.add(promise); promise.finally(() => running.delete(promise)); return promise; };
   // The first hop joins the probe's targets when found, changes with it, and leaves when dropped.
-  let firstHop = null;
   const record = (rec) => collector.record(rec);
-  firstHop = createFirstHop({
+  const firstHop = createFirstHop({
     gateway: gatewayAddress,
     pin: process.env.FIRST_HOP_PIN || null,
+    initial: lastHop,
     incidentOpen: () => collector.internetIncidentOpen(),
     record,
     onChange: (address) => {
-      probe.setTargets(address ? [...targets, { label: 'isp-first-hop', address }] : targets);
+      probe.setTargets(withHop(address));
       console.log(`[home-watch] ISP first hop: ${address ? 'found' : 'none'}`);
     },
   });
   const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }), onEvent: (e) => {
     // An Internet incident is finalized (every send in it resolved, so a sender restart for a new hop can't
-    // erase its end): look again for the first hop.
-    if (e.event === 'finalized' && e.incident?.type === 'internet') firstHop.discover('incident_closed').catch(() => {});
+    // erase its end): look again for the first hop. Only Internet incidents: they are what the hop explains.
+    if (e.event === 'finalized' && e.incident?.type === 'internet') track(firstHop.discover('incident_closed').catch(() => {}));
   } });
   const dnsProbe = createDnsProbe({ routerAddress: gatewayAddress, record });
-  const webProbe = createWebProbe({ record });
+  const webProbe = createWebProbe({ record, initialEgress: lastEgress?.ip ?? null });
   const retention = (name, fallback) => {
     const value = Number(process.env[name] || fallback);
     if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a whole number of days, not '${process.env[name]}'`);
@@ -262,14 +270,8 @@ async function main() {
   // Upkeep: due days closed every 10 minutes, due clip jobs every minute, a snapshot every hour and after any
   // day close. A failure is logged and retried next time.
   const upkeep = [];
-  const running = new Set(); // upkeep passes in flight: shutdown waits for them before closing the store
   const every = (ms, what, fn) => {
-    const run = () => {
-      const pass = Promise.resolve().then(fn).catch((error) => console.warn(`[home-watch] ${what} failed: ${error.message}`));
-      running.add(pass);
-      pass.finally(() => running.delete(pass));
-      return pass;
-    };
+    const run = () => track(Promise.resolve().then(fn).catch((error) => console.warn(`[home-watch] ${what} failed: ${error.message}`)));
     upkeep.push(setInterval(run, ms));
     return run;
   };
@@ -282,7 +284,7 @@ async function main() {
   every(30 * 1000, 'the Web probe', () => webProbe.runRound());
   every(30 * 1000, 'checking the default route', () => firstHop.checkRoute());
   every(60 * 60 * 1000, 'finding the first hop', () => firstHop.discover('hourly'));
-  firstHop.discover('start').catch((error) => console.warn(`[home-watch] finding the first hop failed: ${error.message}`));
+  track(firstHop.discover('start').catch((error) => console.warn(`[home-watch] finding the first hop failed: ${error.message}`)));
   const snapshot = every(60 * 60 * 1000, 'publishing a snapshot', () => publisher.publish());
   closeDays().then(clips).then(snapshot);
 
