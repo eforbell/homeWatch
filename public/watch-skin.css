@@ -119,5 +119,15 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 @media (min-width: 640px) { .settings-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .settings-form .field small { color: var(--dim); }
 .settings-form .actions { grid-column: 1 / -1; }
+.report-form { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; margin-top: 10px; }
+.report-form .field { flex: 1 1 150px; }
+.check { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; min-height: 40px; flex: 1 1 100%; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent-solid); }
+.report-notes { margin: 4px 0 0; padding-left: 18px; }
+.downloads { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.download { display: inline-flex; align-items: center; min-height: 40px; padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-pill);
+  color: var(--text); text-decoration: none; font-size: 0.9rem; }
+.download:hover { border-color: var(--accent); }
+.download[aria-disabled="true"] { color: var(--dim); pointer-events: none; border-style: dashed; }
 .strip .note-mark { stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 3 3; }
 .hidden { display: none !important; }

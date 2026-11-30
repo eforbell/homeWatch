@@ -361,6 +361,7 @@
     try {
       notesCache = (await getJson('api/notes')).notes;
       renderNotes();
+      renderReports();
     } catch { /* next pass */ }
   }
 
@@ -407,9 +408,75 @@
     if (body.updatedAt && !quiet) say('settings-msg', `Last changed ${when(body.updatedAt)}${body.by ? ` by ${body.by}` : ''}.`);
   }
 
+  // ── Reports ──────────────────────────────────────────────────────────────────────────────────────────
+  // Each download is a plain link (the browser streams the file to disk); its query is the range and the opt-ins.
+  const REPORTS = [
+    { kind: 'incidents', label: 'Incidents' },
+    { kind: 'summary', label: 'Per-minute summary' },
+    { kind: 'events', label: 'Events' },
+    { kind: 'notes', label: 'Notes', needsNotes: true },
+    { kind: 'samples', label: 'Every ping', maxDays: 7 },
+  ];
+  let coverage = { raw: null };
+  async function loadCoverage() {
+    try { coverage = await getJson('api/report/coverage'); renderReports(); } catch { /* the server says so on download */ }
+  }
+  function dateInputValue(t) {
+    const p = wallParts(t);
+    return `${p.year}-${p.month}-${p.day}`;
+  }
+  function reportRange() {
+    const choice = $('report-range').value;
+    // Whole seconds, so "7 days" is exactly 7 days, as the server counts it.
+    const to = Math.floor(Date.now() / 1000);
+    if (choice !== 'custom') return { from: to - Number(choice) * 86400, to };
+    const from = householdEpoch(`${$('report-from').value}T00:00`);
+    const through = householdEpoch(`${$('report-to').value}T00:00`);
+    // "Through" the end date: the next household midnight (a DST day's length is settled by householdEpoch).
+    const next = Number.isFinite(through) ? householdEpoch(`${dateInputValue(through + 36 * 3600)}T00:00`) : NaN;
+    return { from, to: Math.min(next, to) };
+  }
+  function renderReports() {
+    const custom = $('report-range').value === 'custom';
+    $('report-from-field').classList.toggle('hidden', !custom);
+    $('report-to-field').classList.toggle('hidden', !custom);
+    const { from, to } = reportRange();
+    const withNotes = $('report-notes').checked;
+    const inRange = notesCache.filter((n) => n.at >= from && n.at < to);
+    $('report-notes-count').textContent = `(${inRange.length} in range)`;
+    $('report-notes-list').classList.toggle('hidden', !withNotes || !inRange.length);
+    $('report-notes-list').replaceChildren(...inRange.slice().reverse().map((n) => el('li', {}, `${when(n.at)}: ${n.text}`)));
+    const valid = Number.isFinite(from) && Number.isFinite(to) && from < to;
+    const reasons = [];
+    if (!valid) reasons.push('Choose a start date before the end date.');
+    const days = (to - from) / 86400;
+    // Raw samples are kept for 30 days: the household day the range starts on must be one of them.
+    const rawShort = valid && (!coverage.raw || dateInputValue(from) < coverage.raw);
+    if (valid && days > 7) reasons.push('Every ping: at most 7 days.');
+    else if (rawShort) reasons.push(coverage.raw ? `Every ping: kept from ${coverage.raw} on.` : 'Every ping: none kept yet.');
+    if (valid && coverage.minutes && dateInputValue(from) < coverage.minutes) reasons.push(`Summary: hourly, since minute rows start ${coverage.minutes} (they're kept 90 days).`);
+    if (!withNotes) reasons.push('Notes: tick "Include notes" first.');
+    say('report-msg', reasons.join(' '), !valid);
+    $('downloads').replaceChildren(...REPORTS.map((r) => {
+      const blocked = !valid || (r.needsNotes && !withNotes) || (r.maxDays && (days > r.maxDays || rawShort));
+      const q = new URLSearchParams({ kind: r.kind, from: String(Math.floor(from)), to: String(Math.floor(to)) });
+      if ($('report-ip').checked) q.set('ip', '1');
+      if (withNotes) q.set('notes', '1');
+      const a = blocked ? el('a', { class: 'download', 'aria-disabled': 'true' }, `${r.label} (CSV)`)
+        : el('a', { class: 'download', href: `api/report.csv?${q}`, download: '' }, `${r.label} (CSV)`);
+      return a;
+    }));
+  }
+  for (const id of ['report-range', 'report-from', 'report-to', 'report-ip', 'report-notes']) $(id).addEventListener('change', renderReports);
+
   async function loadMe() {
     try { me = await getJson('api/me'); } catch { me = { canWrite: false }; }
     if (!timezone) { try { timezone = (await getJson('api/status')).timezone; } catch { /* the device's zone until then */ } }
+    const today = Date.now() / 1000;
+    $('report-from').value = dateInputValue(today - 7 * 86400);
+    $('report-to').value = dateInputValue(today);
+    renderReports();
+    loadCoverage();
     $('note-form').classList.toggle('hidden', !me.canWrite);
     $('settings-card').classList.toggle('hidden', !me.canWrite);
     if (me.canWrite) {

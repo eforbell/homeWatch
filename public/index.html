@@ -75,6 +75,28 @@
       <div class="notes" id="notes"><p class="fine">Loading…</p></div>
     </section>
 
+    <section class="card" aria-labelledby="reports-title">
+      <h2 class="section-title" id="reports-title">Reports</h2>
+      <p class="fine">Spreadsheet files (CSV) to send your internet provider. Addresses inside your home and the provider's router are never included.</p>
+      <form class="report-form" id="report-form">
+        <label class="field"><span>Range</span>
+          <select id="report-range">
+            <option value="1">Last 24 hours</option>
+            <option value="7" selected>Last 7 days</option>
+            <option value="30">Last 30 days</option>
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+        <label class="field hidden" id="report-from-field"><span>From</span><input type="date" id="report-from"></label>
+        <label class="field hidden" id="report-to-field"><span>To (through)</span><input type="date" id="report-to"></label>
+        <label class="check"><input type="checkbox" id="report-ip"> Include our public IP address</label>
+        <label class="check"><input type="checkbox" id="report-notes"> Include notes <span class="fine" id="report-notes-count"></span></label>
+      </form>
+      <ul class="report-notes fine hidden" id="report-notes-list" aria-label="Notes that will be included"></ul>
+      <div class="downloads" id="downloads"></div>
+      <p class="fine" id="report-msg"></p>
+    </section>
+
     <section class="card hidden" id="settings-card" aria-labelledby="settings-title">
       <details>
         <summary><h2 class="section-title" id="settings-title">Settings</h2></summary>
