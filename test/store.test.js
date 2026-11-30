@@ -23,6 +23,9 @@ test('raw lines round-trip, including failed sends and finals without replies', 
   ];
   for (const rec of recs) assert.deepEqual(parseRawLine(rawLine(rec), '1.1.1.1'), rec);
   assert.equal(parseRawLine('f,42,7,18000', '1.1.1.1'), null, 'a torn line parses to nothing');
+  assert.equal(parseRawLine('s,1,2,3,', '1.1.1.1'), null, 'a send cut before its errno field');
+  assert.equal(parseRawLine('f,1,2,3,on_time,20,', '1.1.1.1'), null, 'a reply cut before its arrival time');
+  assert.equal(parseRawLine('f,1,2,3,on_ti,,', '1.1.1.1'), null, 'a cut-off outcome');
 });
 
 test('sends are filed by household day, a late final joins its send\'s day, and each day starts with a checkpoint', async () => {
@@ -131,4 +134,16 @@ test('a minute row: counts by send time, histogram of replies, and the classifie
   assert.ok(row.quorum.knownS > 59);
   assert.ok(row.verdicts.locality_undetermined > 10, 'no gateway probe here, so the locality is undetermined');
   assert.equal(summarizeMinute(result, T + 600), null, 'nothing measured');
+});
+
+test('files of earlier days are closed when the day rolls over', async () => {
+  const dir = tmp();
+  const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  store.appendRaw({ type: 'sent', session: '1', target: '1.1.1.1', seq: 1, sendWall: 1800000000, ok: true });
+  store.appendRaw({ type: 'sent', session: '1', target: '1.1.1.1', seq: 2, sendWall: 1800000000 + 86400, ok: true });
+  await store.flush();
+  assert.equal(store.stats().open, 2);
+  await store.closeStale(store.dayOf(1800000000 + 86400));
+  assert.equal(store.stats().open, 1);
+  await store.close();
 });

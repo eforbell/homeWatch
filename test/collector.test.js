@@ -129,3 +129,78 @@ test('a clean stop writes a heartbeat, so the next start records only the real g
   await collector.stop();
   assert.equal(store.readHeartbeat(), T0 + 50);
 });
+
+test('an outage that continues through a restart is recorded after it, as a new incident', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const clock = { now: T0 };
+  const lost = (t, k) => INTERNET.includes(t) && k >= 100 && k < 1000;
+  let store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  let probe = fakeProbe();
+  let collector = createCollector({ store, probe, config: CONFIG, now: () => clock.now, timers: noTimers });
+  await collector.start();
+  drive(collector, probe, ledger({ to: 150, lost }), clock, T0 + 150);
+  await store.writeHeartbeat(T0 + 150);
+  await store.close(); // crash
+
+  clock.now = T0 + 400;
+  store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  probe = fakeProbe();
+  collector = createCollector({ store, probe, config: CONFIG, now: () => clock.now, timers: noTimers });
+  await collector.start();
+  drive(collector, probe, ledger({ from: 400, to: 700, lost }), clock, T0 + 700);
+  await collector.stop();
+
+  const journal = store.readJournal();
+  const opens = journal.filter((e) => e.event === 'open');
+  assert.equal(opens.length, 2, journal.map((e) => e.event).join(' '));
+  assert.ok(opens[1].incident.start >= T0 + 400, 'the post-restart outage starts after the restart');
+  assert.ok(journal.some((e) => e.event === 'closed_at_restart' && e.id === opens[0].id));
+});
+
+test('a failing heartbeat write or minute pass is logged, never fatal', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const clock = { now: T0 };
+  const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  store.writeHeartbeat = () => Promise.reject(new Error('ENOSPC: no space left on device'));
+  const callbacks = [];
+  const timers = { setInterval: (fn) => { callbacks.push(fn); return callbacks.length; }, clearInterval: () => {} };
+  const probe = fakeProbe();
+  const collector = createCollector({ store, probe, config: CONFIG, now: () => clock.now, timers });
+  await collector.start();
+  const warnings = [];
+  const original = console.warn;
+  console.warn = (msg) => warnings.push(msg);
+  try {
+    for (const fn of callbacks) fn();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    console.warn = original;
+  }
+  assert.ok(warnings.some((w) => /heartbeat failed: ENOSPC/.test(w)));
+  store.writeHeartbeat = async () => {};
+  await collector.stop();
+});
+
+test('minutes are written only once every send in them is final: none counts a send as unmeasured', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const clock = { now: T0 };
+  const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  const probe = fakeProbe();
+  const collector = createCollector({ store, probe, config: CONFIG, now: () => clock.now, timers: noTimers });
+  await collector.start();
+  // Finals arrive only once the horizon has passed, as the probe reports them.
+  const records = ledger({ to: 500, lost: (t, k) => INTERNET.includes(t) && k % 7 === 0 })
+    .map((r) => (r.type === 'final' && r.outcome === 'lost' ? { ...r, at: r.sendWall + 91 } : { ...r, at: r.sendWall }))
+    .sort((a, b) => a.at - b.at);
+  let i = 0;
+  for (let t = T0; t <= T0 + 500; t += 1) {
+    clock.now = t;
+    while (i < records.length && records[i].at < t) { const { at, ...rec } = records[i++]; probe.emit('record', rec); }
+    if ((t - T0) % 2 === 0) collector.evaluate();
+    if ((t - T0) % 10 === 5) collector.writeMinutes();
+  }
+  await collector.stop();
+  const minutes = store.readMinutes(store.dayOf(T0));
+  assert.ok(minutes.length >= 4);
+  for (const m of minutes) for (const p of Object.values(m.probes)) assert.equal(p.unmeasured, 0, `minute ${m.t - T0}`);
+});
