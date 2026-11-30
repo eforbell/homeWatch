@@ -100,6 +100,12 @@ test('a snapshot: built outside history/, complete, with unchanged files hard-li
   assert.equal(publisher.snapshots().length, 2, 'older snapshots are deleted');
   const ino = (s) => fs.statSync(path.join(s.dir, 'hours', '2027-01.ndjson.gz')).ino;
   assert.equal(ino(a), ino(b), 'the unchanged file is one file, linked');
+  const trash = () => fs.readdirSync(store.paths.liveDir).filter((n) => n.startsWith('.trash-'));
+  assert.equal(trash().length, 1, 'the retired snapshot waits in live/ (a backup may still be reading it)');
+  clock.now += 1;
+  await publisher.publish();
+  assert.equal(trash().length, 1, 'the earlier one is gone at the next publish; the newly retired one waits');
+  assert.equal(publisher.snapshots().length, 2);
   await collector.stop();
 });
 
@@ -250,7 +256,13 @@ test('the rebuild follows an outage across chunks until it ends: one incident, n
   store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
   const after = createPublisher({ store, config: CONFIG, now: () => W + 9000, rebuildChunkS: 1800 });
   const detected = after.detect();
+  // The rebuild yields to the event loop (the health check must keep answering during a long one).
+  let finished = false;
+  let ranMeanwhile = false;
+  setImmediate(() => { if (!finished) ranMeanwhile = true; });
   const rebuilt = await after.restore(detected.snapshot, DEFAULT_SETTINGS);
+  finished = true;
+  assert.equal(ranMeanwhile, true, 'other work ran while the rebuild was going');
   assert.equal(rebuilt.incidents, 1);
   const fin = store.readJournal().find((e) => e.event === 'finalized');
   assert.ok(fin.incident.spanS > 4000 && fin.incident.spanS < 4300, `span ${fin.incident.spanS}`);

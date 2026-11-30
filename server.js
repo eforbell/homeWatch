@@ -87,12 +87,14 @@ function sendJson(res, status, body) {
 }
 
 // /api/health is open (Home Base probes it over the socket without identity) and minimal: whether the
-// collector is running, never addresses or verdicts. It is healthy whatever the WAN is doing.
-function createServer({ probe }) {
+// collector is running, never addresses or verdicts. It is healthy whatever the WAN is doing, and while a
+// restore is being rebuilt (state.restoring): the app is working, and Home Base's restore waits for readiness.
+function createServer({ probe, state = {} }) {
   return http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://home-watch.invalid');
     if (pathname === '/api/health' && (req.method === 'GET' || req.method === 'HEAD')) {
       const collector = probe.health();
+      if (state.restoring) return sendJson(res, 200, { ok: true, restoring: true, collector });
       return sendJson(res, collector.alive ? 200 : 503, { ok: collector.alive, collector });
     }
     return sendJson(res, 404, { error: 'not found' });
@@ -249,7 +251,8 @@ async function main() {
     else if (process.env.HOME_WATCH_LOG_RECORDS === '1') console.log(JSON.stringify(rec));
   });
 
-  const server = createServer({ probe });
+  const state = { restoring: false };
+  const server = createServer({ probe, state });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
@@ -261,7 +264,8 @@ async function main() {
   const detected = publisher.detect();
   if (detected.state === 'restored') {
     console.log(`[home-watch] history/ was restored (${detected.snapshot.id}${detected.resumed ? ', resuming' : ''}); rebuilding from raw/`);
-    const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS);
+    state.restoring = true;
+    const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS).finally(() => { state.restoring = false; });
     console.log(`[home-watch] restore done: ${rebuilt.incidents} incident(s) and ${rebuilt.minutes} minute(s) rebuilt since the snapshot`);
   }
   await collector.start();
