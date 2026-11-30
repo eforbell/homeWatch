@@ -10,7 +10,10 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
+const { DEFAULT_SETTINGS } = require('./lib/classify');
 const { createCollector } = require('./lib/collector');
+const { createCompactor } = require('./lib/compact');
+const { createPublisher } = require('./lib/publish');
 const { createPingProbe } = require('./lib/ping-probe');
 const { createStore } = require('./lib/store');
 
@@ -201,7 +204,16 @@ async function main() {
   const store = createStore({ dir, timezone, node });
   const internet = targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
   const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
-  const collector = createCollector({ store, probe, config: { node, targets: { gateway, internet } } });
+  const config = { node, targets: { gateway, internet }, settings: DEFAULT_SETTINGS };
+  const collector = createCollector({ store, probe, config });
+  const retention = (name, fallback) => {
+    const value = Number(process.env[name] || fallback);
+    if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a whole number of days, not '${process.env[name]}'`);
+    return value;
+  };
+  const compactor = createCompactor({ store, settings: DEFAULT_SETTINGS,
+    rawRetentionDays: retention('RAW_RETENTION_DAYS', 30), minuteRetentionDays: retention('MINUTE_RETENTION_DAYS', 90) });
+  const publisher = createPublisher({ store, config });
   probe.on('record', (rec) => {
     if (rec.type === 'sender' || rec.type === 'unmeasured') console.log(`[home-watch] ${JSON.stringify(rec)}`);
     else if (process.env.HOME_WATCH_LOG_RECORDS === '1') console.log(JSON.stringify(rec));
@@ -213,9 +225,33 @@ async function main() {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
     console.log(`[home-watch] listening on ${where}; probing ${targets.map((t) => t.label).join(', ')}`);
   });
-  // Recovery (journal, restart gap, rebuild from raw) runs before the probe produces its first record.
+  // A restore (history/ replaced by Home Base) is handled first: its snapshot becomes live/, and everything after
+  // it is rebuilt from raw/. Then the collector's own recovery (journal, restart gap, rebuild of the window) runs,
+  // all before the probe produces its first record.
+  const detected = publisher.detect();
+  if (detected.state === 'restored') {
+    console.log(`[home-watch] history/ was restored (${detected.snapshot.id}${detected.resumed ? ', resuming' : ''}); rebuilding from raw/`);
+    const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS);
+    console.log(`[home-watch] restore done: ${rebuilt.incidents} incident(s) and ${rebuilt.minutes} minute(s) rebuilt since the snapshot`);
+  }
   await collector.start();
   probe.start();
+
+  // Upkeep: due days closed every 10 minutes, due clip jobs every minute, a snapshot every hour and after any
+  // day close. A failure is logged and retried next time.
+  const upkeep = [];
+  const every = (ms, what, fn) => {
+    const run = () => Promise.resolve().then(fn).catch((error) => console.warn(`[home-watch] ${what} failed: ${error.message}`));
+    upkeep.push(setInterval(run, ms));
+    return run;
+  };
+  const closeDays = every(10 * 60 * 1000, 'closing days', async () => {
+    const { closed } = await compactor.closeDueDays();
+    if (closed.length) await publisher.publish();
+  });
+  const clips = every(60 * 1000, 'cutting clips', () => compactor.runClipJobs());
+  const snapshot = every(60 * 60 * 1000, 'publishing a snapshot', () => publisher.publish());
+  closeDays().then(clips).then(snapshot);
 
   // Waits for the sender to exit (SIGKILL after its grace period) before the process does, so a stuck
   // sender is never left behind. The outer timer is a last resort beyond that grace.
@@ -224,6 +260,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     setTimeout(() => process.exit(1), 10000).unref();
+    for (const handle of upkeep) clearInterval(handle);
     // The probe first: stopping it emits the final records for whatever was outstanding, which the collector
     // still stores.
     await Promise.all([probe.stop(), new Promise((resolve) => server.close(resolve))]);
