@@ -378,3 +378,15 @@ test('a DNS incident spanning an Internet incident stays one incident: folded ro
   assert.equal(dnsIncidents.length, 1, JSON.stringify(dnsIncidents.map((i) => [i.start - T0, i.end - T0, i.interrupted])));
   assert.equal(dnsIncidents[0].interrupted, false);
 });
+
+test('a burst of held replies released just after the quorum recovers belongs to the incident', () => {
+  // 1.1.1.1 and 8.8.8.8 silent from 100; 8.8.8.8 recovers at 140, 1.1.1.1's held replies all land at about 141.
+  const records = ledger({ to: 300, outcome: (t, k) => {
+    if (t === '8.8.8.8' && between(k, 100, 140)) return 'lost';
+    if (t === '1.1.1.1' && between(k, 100, 140)) return (141 - k) * 1000 + 40;
+    return 'ok';
+  } });
+  const [inc] = internetIncidents(run(records, 300));
+  assert.ok(inc);
+  assert.ok(inc.lateBursts.some((b) => b.target === '1.1.1.1' && b.count >= 5), JSON.stringify(inc.lateBursts));
+});
