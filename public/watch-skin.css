@@ -128,6 +128,7 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 .download { display: inline-flex; align-items: center; min-height: 40px; padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-pill);
   color: var(--text); text-decoration: none; font-size: 0.9rem; }
 .download:hover { border-color: var(--accent); }
+.download.primary { text-decoration: none; background: var(--accent-solid); color: var(--accent-solid-ink); border-color: transparent; flex-basis: 100%; justify-content: center; font-weight: 600; }
 .download[aria-disabled="true"] { color: var(--dim); pointer-events: none; border-style: dashed; }
 .strip .note-mark { stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 3 3; }
 .hidden { display: none !important; }

@@ -411,6 +411,7 @@
   // ── Reports ──────────────────────────────────────────────────────────────────────────────────────────
   // Each download is a plain link (the browser streams the file to disk); its query is the range and the opt-ins.
   const REPORTS = [
+    { kind: 'pdf', label: 'Report for your provider', format: 'PDF', primary: true },
     { kind: 'incidents', label: 'Incidents' },
     { kind: 'summary', label: 'Per-minute summary' },
     { kind: 'events', label: 'Events' },
@@ -459,11 +460,14 @@
     say('report-msg', reasons.join(' '), !valid);
     $('downloads').replaceChildren(...REPORTS.map((r) => {
       const blocked = !valid || (r.needsNotes && !withNotes) || (r.maxDays && (days > r.maxDays || rawShort));
-      const q = new URLSearchParams({ kind: r.kind, from: String(Math.floor(from)), to: String(Math.floor(to)) });
+      const q = r.kind === 'pdf' ? new URLSearchParams({ from: String(Math.floor(from)), to: String(Math.floor(to)) })
+        : new URLSearchParams({ kind: r.kind, from: String(Math.floor(from)), to: String(Math.floor(to)) });
       if ($('report-ip').checked) q.set('ip', '1');
       if (withNotes) q.set('notes', '1');
-      const a = blocked ? el('a', { class: 'download', 'aria-disabled': 'true' }, `${r.label} (CSV)`)
-        : el('a', { class: 'download', href: `api/report.csv?${q}`, download: '' }, `${r.label} (CSV)`);
+      const text = `${r.label} (${r.format || 'CSV'})`;
+      const cls = `download${r.primary ? ' primary' : ''}`;
+      const a = blocked ? el('a', { class: cls, 'aria-disabled': 'true' }, text)
+        : el('a', { class: cls, href: `api/report.${r.kind === 'pdf' ? 'pdf' : 'csv'}?${q}`, download: '' }, text);
       return a;
     }));
   }

@@ -296,3 +296,43 @@ test('a day of raw samples streams without holding up the event loop', async () 
   assert.equal(rows, 1 + 86400 * labels.length);
   assert.ok(h.max / 1e6 < 60, `the event loop was held up ${Math.round(h.max / 1e6)} ms`);
 });
+
+test('the PDF: built in a worker, same opt-ins and limits; its content carries no address outside the allowlist', async () => {
+  const { reports, end, store, notes } = await world();
+  const { reportData } = require('../lib/report-data');
+  // The PDF renders only this data: check it for every opt-in combination.
+  for (const ip of [false, true]) {
+    const data = reportData({ store, notes: ip ? notes.list() : null, timezone: 'America/New_York', internet: INTERNET, from: T0, to: end, ip, now: end });
+    const text = JSON.stringify(data);
+    for (const address of [GATEWAY, FIRST_HOP, CUSTOM]) assert.ok(!text.includes(address), `report data leaks ${address}`);
+    assert.equal(text.includes(EGRESS), ip, 'the egress IP only when asked');
+    assert.ok(!text.includes('Parent'));
+    assert.equal(data.incidents.length, 1);
+    assert.match(data.headline, /^LAN gateway: 0 lost of \d+\. Internet: 1 incident, 2\d s impaired.*ISP first hop also silent in 0 of the 1 where it was measured/);
+    assert.deepEqual(data.probes.map((p) => p.name), ['LAN gateway', 'ISP first hop', '1.1.1.1', '8.8.8.8', 'Internet target 1']);
+  }
+  await serve({ reports }, async (call) => {
+    const res = await call(`/api/report.pdf?from=${T0}&to=${end}&notes=1`);
+    assert.equal(res.status, 200, res.text.slice(0, 200));
+    assert.equal(res.headers['content-type'], 'application/pdf');
+    assert.match(res.headers['content-disposition'], /home-watch-report-2027-01-15-to-2027-01-15\.pdf/);
+    assert.ok(res.text.startsWith('%PDF-'));
+    assert.match(res.text, /\/Count 3\b|\/Count [1-4]\b/, 'a few pages, not one per footer');
+    assert.equal((await call(`/api/report.pdf?from=${end}&to=${T0}`)).status, 400);
+    assert.equal((await call(`/api/report.pdf?from=${T0 - 400 * 86400}&to=${end}`)).status, 400);
+  });
+  const restoring = createReports({ store, notes, state: { restoring: true }, now: () => end });
+  await assert.rejects(restoring.pdf(null, new URLSearchParams()), (e) => e.status === 503);
+});
+
+test('the PDF renderer: empty ranges draw labeled frames; characters outside the PDF fonts print as "?"', async () => {
+  const { render, printable } = require('../lib/pdf');
+  assert.equal(printable('café “ok” – 😀 漢'), 'café “ok” – ? ?');
+  const empty = {
+    range: { from: '2027-01-15 03:00:00 -05:00', to: '2027-01-16 03:00:00 -05:00', fromT: T0, toT: T0 + 86400, timezone: 'America/New_York', days: 1 },
+    generated: '2027-01-16 03:00:00 -05:00', tier: null, rows: 0, headline: 'No internet incidents in this range.', probes: [], incidents: [], otherKinds: {},
+    daily: [], byHour: Array.from({ length: 24 }, () => ({ impairedMin: 0, knownMin: 0 })), restarts: 0, unmeasured: 0, egress: null, currentEgress: null, notes: [],
+  };
+  const pdf = await render(empty);
+  assert.ok(pdf.subarray(0, 5).toString() === '%PDF-' && pdf.length > 1000);
+});
