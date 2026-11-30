@@ -1,7 +1,8 @@
 # Plan: Home Watch phase 2 — is it the Wi-Fi or the internet?
 
-Status: draft for the operator's review. Revised after Codex rounds 1 and 2 (see the end). Nothing here is built
+Status: draft for the operator's review. Revised after Codex rounds 1 to 3 (see the end). Nothing here is built
 yet.
+
 
 
 ## Why
@@ -79,14 +80,16 @@ The detail (median, jitter, spikes, a 30 s strip with both lines) sits under the
 **The internet half is provisional for two minutes.** Phase 1 settles a ping's fate only after its 120 s
 horizon. So a check has a life of its own, separate from the socket:
 
-1. When the 30 s run ends, the server saves the result under a **run id** as `provisional`, with the internet
-   half taken from the live readings, and sends the run id and that verdict over the socket. The socket then
-   closes (it never lives past 60 s).
+1. At 30 s the server **stops sending** challenges, and waits until every outstanding one has been echoed or
+   reached its 2 s deadline, so a slow last few count as the spikes they are. Then it saves the result under a
+   **run id** as `provisional`, with the internet half taken from the live readings, and sends the run id and
+   that verdict over the socket. The socket then closes (it never lives past 60 s).
 2. The page shows the verdict, says "checking the internet's final numbers", and reads `api/checks/<run id>`
    every 15 s.
 3. Once phase 1's horizon has passed the run's last second, the server recomputes the internet half from final
-   data and marks the result `final`. The page updates the sentence if it changed. A restart in between finalizes
-   it on start.
+   data and marks the result `final`. The page updates the sentence if it changed. A provisional result keeps its
+   original finalization time: after a restart, one already due is finalized on start, and one not yet due gets
+   its timer back.
 
 History and reports show only final results.
 
@@ -231,7 +234,9 @@ it's away, or it would hide exactly the outage it's there to record.
 - **Once at home is verified, a target that stops answering is loss.** That includes the home server and the
   gateway.
 - **A replaced router** keeps the home's addresses but changes the MAC. A probe that finds the home gateway
-  address and subnet with a different MAC reports `new_router`, with that MAC, rather than `away`. (A network
+  address and subnet with a different MAC reports `new_router`, with that MAC, rather than `away`, and stops
+  measuring. That applies whenever a different MAC is **seen**, including in the probe's once-a-minute look at
+  the neighbour table with the link and route unchanged; only a **missing** entry is tolerated. (A network
   elsewhere that happens to share the private addresses would look the same, so this needs a parent's eye.)
   Settings shows "2 devices see a new router" with the MAC; a parent confirms it, and every probe's settings
   carry the new fingerprint at its next report.
@@ -339,7 +344,10 @@ what to do if a step fails.
 
 The reply carries the probe's settings, as data, and the server's receive and send times for the next clock
 exchange. If Home Watch is unreachable, the probe keeps up to 24 hours of minute summaries and sends them oldest
-first, split into requests that fit the 256 KB limit. Home Watch rejects minutes more than 24 hours old or more
+first, split into requests that fit the 256 KB limit. Anything older is dropped, but **never silently**: the
+probe sends an **expired** record for the batch sequence numbers it dropped, with the time span they covered.
+Home Watch logs it like a batch, marks that span not measuring, and counts those sequence numbers as accounted
+for. Home Watch rejects minutes more than 24 hours old or more
 than a minute in the future, and accepts nothing while a restore runs (503; the probe retries).
 
 **Clocks.** Each report carries the probe's send time, and the reply carries Home Watch's receive and send times;
@@ -352,7 +360,10 @@ afterwards would misplace everything recorded before the jump. So:
 - The probe numbers its **clock epochs**: a new epoch starts whenever its wall clock and its monotonic clock
   disagree by more than 1 s (a jump, a sleep with a clock change). Every minute summary, interval and exchange
   carries its epoch.
-- An offset applies only to data from **its own epoch**. Data from an epoch with no completed exchange is
+- **An exchange that straddles a clock step is thrown away.** Each of the probe's two timestamps in an exchange
+  (sending the report, receiving the reply) carries its epoch; if they differ, the exchange gives no offset. A
+  1.5 s step between them would otherwise yield an offset about 750 ms wrong with a small-looking uncertainty.
+- An offset applies only to data from **its own epoch**. Data from an epoch with no valid exchange is
   **uncalibrated**: kept, shown with "clock not checked", and never used for second-monitor matching.
 - Home Watch flags a device's row when its offset is over 2 s, or when it changes epoch.
 
@@ -440,7 +451,10 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   - its **known** intervals (time it was measuring with a known quorum);
   - its **finalized-through watermark**: everything before it is final (phase 1's 120 s horizon has passed).
     Numenor advances its copy of the watermark only through **contiguous** batches: a missing sequence number
-    holds it back until the batch arrives.
+    holds it back until the batch, or an **expired** record covering it, arrives. As a backstop, a sequence
+    number still missing when later batches cover time over 25 hours past it is treated as expired. The
+    watermark is **corrected by its epoch's offset** before it's compared with numenor's incident times; an
+    uncalibrated watermark doesn't advance.
 - **Numenor keeps its own intervals too.** Phase 1's incident record keeps only the impaired duration, so when an
   internet incident is finalized numenor journals its **impaired intervals** with it. Matching can then run
   hours later, from the journal alone.
@@ -496,15 +510,24 @@ live/devices.json                          token digests, revocations           
 watermark. Batches from devices can't be: they arrive out of order and late. So received data has its own
 contract:
 
-1. **The commit point.** A batch is accepted by appending it to `raw/probes/<device-id>/` together with its batch
-   id, the receive time, and the **decisions made on arrival**: which minutes or intervals were admitted (the
-   24-hour rule, closed days) and the epoch offset applied. The append and its entry in the receive log are
-   `fsync`ed, and only then is the batch acknowledged. A resent batch whose id is already logged is acknowledged
-   and ignored.
+1. **The commit point.** A batch is accepted in two appends, each `fsync`ed before the next:
+   - the **raw record**: the batch, its batch id, the receive time, and the **decisions made on arrival**:
+     which minutes or intervals were admitted (the 24-hour rule, closed days) and the epoch offset applied;
+   - then the **receive-log entry**, which names that exact raw record (file, byte offset, length and SHA-256).
+
+   The log entry is the commit; only then is the batch acknowledged. A raw record with no log entry (a crash
+   between the two appends) is ignored, and a retry of the same batch writes a new raw record, with its own
+   decisions, and the log entry names that one. A resent batch whose id is already logged is acknowledged and
+   ignored.
 2. **Applying.** Accepted batches are applied, in receive-log order, through the store's queue, to the derived
-   files (probe minutes, monitor intervals, and the second-monitor findings they settle). The **applied
-   cursor**, the last receive-log entry applied, is written with them. Applying is idempotent: a minute or
-   interval is keyed by device, target and time, and a finding by incident.
+   files (probe minutes, monitor intervals, rebuilt hours, and the second-monitor findings they settle). These
+   writes don't go through phase 1's buffered appender, which logs a failed write rather than failing: each is
+   written and `fsync`ed directly, and any error stops applying. **The applied cursor advances only after every
+   derived write for that entry has succeeded and reached disk.** A failure leaves the cursor where it was, and
+   applying retries on the next report or timer. Applying is idempotent: a minute or interval is keyed by
+   device, target and time, and a finding by incident, so re-applying an entry whose writes partly landed is
+   harmless.
+
 3. **The snapshot** is published under the same queue, so it holds the derived files and the applied cursor as
    one consistent pair.
 4. **On start and after a restore**, every receive-log entry after the applied cursor is applied again, using
@@ -575,8 +598,13 @@ the operator wants the Spectrum evidence sooner.
   - matching: seen by both, this server only, partly seen, unknown at 89% and 90% coverage, unknown with a large
     clock uncertainty or uncalibrated data, pending before the watermark and while a batch is missing, pending
     turning unknown after 24 h, and two incidents whose envelopes overlap but whose impaired intervals don't;
-  - a crash after a batch is logged but before it's applied (re-applied on start), and a restore of an older
-    backup that re-applies a batch today's 24-hour rule would refuse;
+  - a crash after a batch is logged but before it's applied (re-applied on start), a crash between the raw
+    append and the log entry (the orphan ignored, the retry applied with its own decisions), a derived write that
+    fails (the cursor stays put), and a restore of an older backup that re-applies a batch today's 24-hour rule
+    would refuse;
+  - an expired record releasing the watermark after a long outage, and the 25-hour backstop when one never comes;
+  - a clock exchange straddling a 1.5 s step, rejected;
+  - a check whose last six challenges take 700 ms each, counted as spikes;
   - a resent batch stored once, minutes outside the 24 h window refused, a revoked token refused at once, a room
     probe's token refused for monitor evidence;
   - a cross-origin WebSocket upgrade refused, a probe route refusing a browser-style request;
@@ -656,3 +684,13 @@ resolved. What changed:
 | Jitter couldn't merge exactly across minutes | Slots are numbered; a minute keeps its first and last slot; a boundary pair needs consecutive answered slots. Probe days have their own close state. |
 | Windows sampling and launch | A pool of 10 `Ping` instances per 0.2 s target, or 1 s. The installer runs with process-scoped `RemoteSigned`. The task stays visible, with the window hidden on its action, and it starts and continues on battery. |
 | Nits | Origin compared as `new URL(APP_PUBLIC_URL).origin`. Each void reason has its own message. |
+
+**Codex round 3** asked for changes. It found the other round-2 findings resolved. What changed:
+
+| Finding | Change |
+|---|---|
+| The applied cursor could get ahead of durable data | Derived writes are `fsync`ed directly, not through phase 1's buffered appender, and an error stops applying. The cursor advances only after every write for an entry is on disk. Each receive-log entry names its exact raw record, so an orphan from a crash between the two appends is ignored. |
+| An expired batch could stall the monitor watermark for ever | The sender sends an expired record for sequence numbers it drops. The receiver also treats a sequence still missing 25 hours past its neighbours as expired. |
+| An exchange could straddle the clock step it isolates | An exchange whose two probe timestamps are in different epochs is rejected. The watermark is epoch-corrected before comparison, and an uncalibrated one doesn't advance. |
+| Closing the check at 30 s dropped slow final echoes | Sending stops at 30 s; outstanding challenges run to their 2 s deadlines before the result is saved. |
+| Nits | A different MAC seen at any time means `new_router`; only a missing entry is tolerated. A provisional check keeps its original finalization time across a restart. |
