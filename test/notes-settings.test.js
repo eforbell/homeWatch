@@ -85,7 +85,10 @@ function send(base, method, p, headers = {}, body) {
 async function withServer(opts, fn) {
   const server = createServer({ probe: { health: () => ({ alive: true, lastSampleAgeS: 0 }) }, ...opts });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  try { await fn((...args) => send(`http://127.0.0.1:${server.address().port}`, ...args)); } finally { server.close(); }
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = (...args) => send(base, ...args);
+  call.base = base;
+  try { await fn(call); } finally { server.close(); }
 }
 const JSON_HEADERS = { 'content-type': 'application/json' };
 
@@ -133,4 +136,59 @@ test("tailnet mode: a parent adds notes and changes settings; a kid reads them a
     assert.equal((await call('DELETE', `/api/notes/${added.json().note.id}`, parent)).status, 200);
     assert.equal((await call('POST', '/api/notes', { ...parent, 'content-type': 'text/plain' }, { text: 'x' })).status, 403, 'JSON only (the guard)');
   });
+});
+
+test('re-saving with the saved pin never re-checks it; "automatic" is remembered as a choice', () => {
+  const file = path.join(tmp(), 'settings.json');
+  const settings = createSettings({ file, defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  assert.equal(settings.pinChosen(), false);
+  settings.update({ firstHopPin: '198.51.100.9' }, { pinAllowed: () => true });
+  // The route moved: the pinned hop no longer answers, yet a threshold change with the same pin still saves.
+  assert.deepEqual(settings.update({ values: { lateMs: 3000 }, firstHopPin: '198.51.100.9' }, { pinAllowed: () => false }).changed, { lateMs: [2000, 3000] });
+  assert.deepEqual(settings.update({ firstHopPin: null }).changed, { firstHopPin: ['198.51.100.9', null] });
+  const again = createSettings({ file, defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  assert.equal(again.firstHopPin(), null);
+  assert.equal(again.pinChosen(), true, 'automatic was chosen, so FIRST_HOP_PIN no longer applies');
+});
+
+test('reload reads a file a restore replaced', () => {
+  const dir = tmp();
+  const notes = createNotes({ file: path.join(dir, 'notes.json') });
+  notes.add({ text: 'before the restore' });
+  fs.writeFileSync(path.join(dir, 'notes.json'), JSON.stringify({ notes: [{ id: 'abcdefabcdef', at: T, text: 'from the backup' }] }));
+  notes.reload();
+  assert.deepEqual(notes.list().map((n) => n.text), ['from the backup']);
+  const settingsFile = path.join(dir, 'settings.json');
+  const settings = createSettings({ file: settingsFile, defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  fs.writeFileSync(settingsFile, JSON.stringify({ values: { lateMs: 4000, bogus: 1, downSilenceS: 5 }, firstHopPin: 'not-an-ip', pinChosen: true }));
+  settings.reload();
+  assert.equal(settings.classify().lateMs, 4000);
+  assert.deepEqual(settings.status(), {}, 'an out-of-range value is dropped');
+  assert.equal(settings.firstHopPin(), null);
+});
+
+test('a token with a different byte length is refused, not a crash; 413 and 415 reach the client', async () => {
+  const prior = process.env.ADMIN_TOKEN;
+  process.env.ADMIN_TOKEN = 'abcdefghijklmnop';
+  try {
+    await withServer({ writes: writesFor(tmp()) }, async (call) => {
+      // Same string length, different byte length.
+      const odd = await new Promise((resolve, reject) => {
+        const req = http.request(`${call.base}/api/notes`, { method: 'POST', headers: { ...JSON_HEADERS, 'x-admin-token': Buffer.from('\u00e9bcdefghijklmno', 'latin1').toString('latin1') } }, (res) => { res.resume(); resolve(res.statusCode); });
+        req.on('error', reject);
+        req.end('{"text":"x"}');
+      });
+      assert.equal(odd, 403);
+      const admin = { ...JSON_HEADERS, 'x-admin-token': 'abcdefghijklmnop' };
+      assert.equal((await call('POST', '/api/notes', admin, { text: 'x'.repeat(9000) })).status, 413);
+      assert.equal((await call('POST', '/api/notes', { ...admin, 'content-type': 'text/plain' }, { text: 'x' })).status, 415);
+      assert.equal((await call('GET', '/api/health')).status, 200, 'still serving');
+    });
+    process.env.ADMIN_TOKEN = 'short';
+    await withServer({ writes: writesFor(tmp()) }, async (call) => {
+      assert.equal((await call('POST', '/api/notes', { ...JSON_HEADERS, 'x-admin-token': 'short' }, { text: 'x' })).status, 403, 'a token under 16 characters is no token');
+    });
+  } finally {
+    if (prior === undefined) delete process.env.ADMIN_TOKEN; else process.env.ADMIN_TOKEN = prior;
+  }
 });

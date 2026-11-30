@@ -312,11 +312,28 @@
     $(id).textContent = text;
     $(id).classList.toggle('bad', bad);
   }
+  // Note times are household time, like everything else on the page (not the viewing device's zone).
+  function wallParts(t) {
+    const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    return Object.fromEntries(fmt.formatToParts(new Date(t * 1000)).map((p) => [p.type, p.value]));
+  }
   function localInputValue(t) {
-    // datetime-local wants the viewer's local wall time
-    const d = new Date(t * 1000);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const p = wallParts(t);
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+  }
+  // "YYYY-MM-DDTHH:MM" in household time -> epoch seconds: guess it as UTC, then correct by the zone's offset there
+  // (twice, so a guess on the other side of a DST change settles).
+  function householdEpoch(value) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value || '');
+    if (!m) return NaN;
+    const wanted = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000;
+    let t = wanted;
+    for (let i = 0; i < 2; i += 1) {
+      const p = wallParts(t);
+      const shown = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute) / 1000;
+      t += wanted - shown;
+    }
+    return t;
   }
 
   function renderNotes() {
@@ -377,9 +394,11 @@
         const v = Number(form.elements[t.key].value);
         if (v !== t.value) values[t.key] = v;
       }
-      const firstHopPin = form.elements.firstHopPin.value || null;
+      const pinChoice = form.elements.firstHopPin.value || null;
+      const change = { values };
+      if (pinChoice !== (body.firstHopPin || null)) change.firstHopPin = pinChoice;
       try {
-        const result = await sendJson('PUT', 'api/settings', { values, firstHopPin });
+        const result = await sendJson('PUT', 'api/settings', change);
         const n = Object.keys(result.changed || {}).length;
         say('settings-msg', n ? `Saved ${n} change${n === 1 ? '' : 's'}.` : 'Nothing changed.');
         loadSettings({ quiet: true });
@@ -390,6 +409,7 @@
 
   async function loadMe() {
     try { me = await getJson('api/me'); } catch { me = { canWrite: false }; }
+    if (!timezone) { try { timezone = (await getJson('api/status')).timezone; } catch { /* the device's zone until then */ } }
     $('note-form').classList.toggle('hidden', !me.canWrite);
     $('settings-card').classList.toggle('hidden', !me.canWrite);
     if (me.canWrite) {
@@ -400,7 +420,7 @@
   }
   $('note-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const at = new Date($('note-at').value).getTime() / 1000;
+    const at = householdEpoch($('note-at').value);
     try {
       await sendJson('POST', 'api/notes', { at, text: $('note-text').value });
       $('note-text').value = '';

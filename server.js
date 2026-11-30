@@ -140,26 +140,31 @@ function readJson(req, limit = 8192) {
   return new Promise((resolve, reject) => {
     if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { reject({ status: 415, message: 'Send JSON.' }); return; }
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > limit) { reject({ status: 413, message: 'Too large.' }); req.destroy(); return; }
+      if (tooLarge) return; // drained, not kept, so the 413 still reaches the client
+      if (size > limit) { tooLarge = true; chunks.length = 0; reject({ status: 413, message: 'Too large.' }); return; }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (tooLarge) return;
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { reject({ status: 400, message: 'Not valid JSON.' }); }
     });
     req.on('error', () => reject({ status: 400, message: 'The request broke off.' }));
   });
 }
 
-// In local mode nobody is signed in, so a write needs ADMIN_TOKEN (sent as X-Admin-Token); without one configured,
-// local mode is read-only. Tailnet mode's gate has already checked the parent role and the origin.
+// In local mode nobody is signed in, so a write needs ADMIN_TOKEN (at least 16 characters, sent as X-Admin-Token);
+// without one configured, local mode is read-only. Tailnet mode's gate has already checked the parent role and the
+// origin. The comparison is of SHA-256 digests: equal lengths whatever was sent, so timingSafeEqual never throws.
+const MIN_ADMIN_TOKEN = 16;
 function localWriteAllowed(req, env = process.env) {
   const expected = String(env.ADMIN_TOKEN || '');
-  const given = String(req.headers['x-admin-token'] || '');
-  if (!expected || given.length !== expected.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  if (expected.length < MIN_ADMIN_TOKEN) return false;
+  const digest = (v) => crypto.createHash('sha256').update(String(v)).digest();
+  return crypto.timingSafeEqual(digest(req.headers['x-admin-token'] || ''), digest(expected));
 }
 
 // api (lib/api.js): status() and history({ from, to }) for the page. suite (lib/suite-identity.js): who may ask;
@@ -283,7 +288,10 @@ async function handleWrite(req, res, pathname, who, writes) {
     }
     return sendJson(res, 404, { error: 'not found' });
   } catch (error) {
-    if (error && error.status) return sendJson(res, error.status, { error: error.message });
+    if (error && error.status) {
+      if (error.status === 413) res.setHeader('connection', 'close');
+      return sendJson(res, error.status, { error: error.message });
+    }
     console.warn(`[home-watch] ${req.method} ${pathname} failed: ${error.message}`);
     return sendJson(res, 500, { error: 'That failed; nothing was changed.' });
   }
@@ -368,7 +376,8 @@ async function main() {
   const record = (rec) => collector.record(rec);
   const firstHop = createFirstHop({
     gateway: gatewayAddress,
-    pin: settings.firstHopPin() || process.env.FIRST_HOP_PIN || null,
+    // A pin (or "automatic") chosen on the page wins over FIRST_HOP_PIN from the environment.
+    pin: settings.pinChosen() ? settings.firstHopPin() : (process.env.FIRST_HOP_PIN || null),
     initial: lastHop,
     incidentOpen: () => collector.internetIncidentOpen(),
     record,
@@ -405,6 +414,16 @@ async function main() {
   // Notes and settings: every write goes through the store's one queue, is recorded in the raw context (settings, so
   // a rebuild after a restore uses the thresholds in force then), and is published with a snapshot at once.
   const publishSoon = () => publisher.publish().catch((error) => console.warn(`[home-watch] publishing after a change failed: ${error.message}`));
+  // Applies the saved settings everywhere they're read: the classifier and collector (config.settings, read on every
+  // pass), the household answer, and, when asked, the first-hop pin.
+  function applySettings({ pin = false } = {}) {
+    config.settings = settings.classify();
+    tracker.setOptions({ ...STATUS_DEFAULTS, ...settings.status() });
+    if (pin) {
+      firstHop.setPin(settings.pinChosen() ? settings.firstHopPin() : (process.env.FIRST_HOP_PIN || null));
+      track(firstHop.discover('pin').catch(() => {}));
+    }
+  }
   const writes = {
     notes: (query) => notes.list(query),
     addNote: async (body, { by }) => {
@@ -422,12 +441,7 @@ async function main() {
       const result = await store.queue(async () => settings.update({ values: body.values || {}, firstHopPin: body.firstHopPin },
         { by, pinAllowed: (address) => firstHop.seenOnRoute().includes(address) }));
       if (result.error || !Object.keys(result.changed).length) return result;
-      config.settings = settings.classify();
-      tracker.setOptions(settings.status());
-      if ('firstHopPin' in result.changed) {
-        firstHop.setPin(settings.firstHopPin());
-        track(firstHop.discover('pin').catch(() => {}));
-      }
+      applySettings({ pin: 'firstHopPin' in result.changed });
       store.appendRaw({ type: 'settings', wall: Date.now() / 1000, by, changed: result.changed, values: config.settings, status: settings.status(), firstHopPin: settings.firstHopPin() });
       publishSoon();
       return result;
@@ -448,6 +462,10 @@ async function main() {
     state.restoring = true;
     const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS).finally(() => { state.restoring = false; });
     console.log(`[home-watch] restore done: ${rebuilt.incidents} incident(s) and ${rebuilt.minutes} minute(s) rebuilt since the snapshot`);
+    // live/ now holds the backup's notes and settings: read them again, so nothing older overwrites them.
+    notes.reload();
+    settings.reload();
+    applySettings({ pin: true });
   }
   await collector.start();
   probe.start();
