@@ -483,3 +483,19 @@ test('the instance lock refuses a live owner, and replaces a dead one or its own
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('setTargets restarts the sender with the new list at once; the same list is a no-op', async () => {
+  const h = harness();
+  h.probe.start();
+  await feed(h.child(), start(), send('1.1.1.1', 1, 1001, 51));
+  assert.equal(h.probe.setTargets(h.probe.targets()), false);
+  const next = [...h.probe.targets(), { label: 'isp-first-hop', address: '198.51.100.193' }];
+  assert.equal(h.probe.setTargets(next), true);
+  assert.deepEqual(h.child().signals, ['SIGTERM']);
+  assert.deepEqual(h.of('final').map((f) => f.outcome), ['unmeasured']);
+  h.child().exit(0);
+  assert.equal(h.children.length, 2, 'restarted without a back-off');
+  assert.ok(h.spawnCalls[1].args.includes('isp-first-hop=198.51.100.193'));
+  await feed(h.child(), start(1010, 9));
+  assert.equal(h.of('unmeasured')[0].reason, 'targets_changed');
+});

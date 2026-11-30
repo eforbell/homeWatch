@@ -13,6 +13,8 @@ const { execFileSync } = require('child_process');
 const { DEFAULT_SETTINGS } = require('./lib/classify');
 const { createCollector } = require('./lib/collector');
 const { createCompactor } = require('./lib/compact');
+const { createDnsProbe, createWebProbe } = require('./lib/dns-web');
+const { createFirstHop } = require('./lib/first-hop');
 const { createPublisher } = require('./lib/publish');
 const { createPingProbe } = require('./lib/ping-probe');
 const { createStore } = require('./lib/store');
@@ -204,8 +206,27 @@ async function main() {
   const store = createStore({ dir, timezone, node });
   const internet = targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
   const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
-  const config = { node, targets: { gateway, internet }, settings: DEFAULT_SETTINGS };
-  const collector = createCollector({ store, probe, config });
+  const config = { node, targets: { gateway, firstHop: 'isp-first-hop', internet }, settings: DEFAULT_SETTINGS };
+  const gatewayAddress = targets.find((t) => t.label === 'lan-gateway')?.address ?? null;
+  // The first hop joins the probe's targets when found, changes with it, and leaves when dropped.
+  let firstHop = null;
+  const record = (rec) => collector.record(rec);
+  firstHop = createFirstHop({
+    gateway: gatewayAddress,
+    pin: process.env.FIRST_HOP_PIN || null,
+    incidentOpen: () => collector.internetIncidentOpen(),
+    record,
+    onChange: (address) => {
+      probe.setTargets(address ? [...targets, { label: 'isp-first-hop', address }] : targets);
+      console.log(`[home-watch] ISP first hop: ${address ? 'found' : 'none'}`);
+    },
+  });
+  const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }), onEvent: (e) => {
+    // An Internet incident has closed: look again for the first hop (skipped while one is open).
+    if (e.event === 'closed' && e.incident?.type === 'internet') firstHop.discover('incident_closed').catch(() => {});
+  } });
+  const dnsProbe = createDnsProbe({ routerAddress: gatewayAddress, record });
+  const webProbe = createWebProbe({ record });
   const retention = (name, fallback) => {
     const value = Number(process.env[name] || fallback);
     if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a whole number of days, not '${process.env[name]}'`);
@@ -256,6 +277,11 @@ async function main() {
     if (closed.length) await publisher.publish();
   });
   const clips = every(60 * 1000, 'cutting clips', () => compactor.runClipJobs());
+  every(10 * 1000, 'the DNS probe', () => dnsProbe.runRound());
+  every(30 * 1000, 'the Web probe', () => webProbe.runRound());
+  every(30 * 1000, 'checking the default route', () => firstHop.checkRoute());
+  every(60 * 60 * 1000, 'finding the first hop', () => firstHop.discover('hourly'));
+  firstHop.discover('start').catch((error) => console.warn(`[home-watch] finding the first hop failed: ${error.message}`));
   const snapshot = every(60 * 60 * 1000, 'publishing a snapshot', () => publisher.publish());
   closeDays().then(clips).then(snapshot);
 
