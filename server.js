@@ -19,6 +19,7 @@ const { createPublisher } = require('./lib/publish');
 const { createApi } = require('./lib/api');
 const crypto = require('crypto');
 const { createNotes } = require('./lib/notes');
+const { createReports } = require('./lib/report');
 const { createSettings } = require('./lib/settings');
 const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
@@ -170,7 +171,7 @@ function localWriteAllowed(req, env = process.env) {
 // api (lib/api.js): status() and history({ from, to }) for the page. suite (lib/suite-identity.js): who may ask;
 // every request passes its gate first (local mode lets everything through). writes: notes and settings
 // ({ notes(query), addNote(body, who), removeNote(id, who), settings(), updateSettings(body, who) }).
-function createServer({ probe, state = {}, api = null, suite = null, writes = null }) {
+function createServer({ probe, state = {}, api = null, suite = null, writes = null, reports = null }) {
   return http.createServer((req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
     const who = suite ? suite.gate(req, res, pathname) : { local: true };
@@ -195,6 +196,14 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       return sendJson(res, 200, { notes: writes.notes({ from: num('from'), to: num('to') }) });
     }
     if (writes && reading && pathname === '/api/settings') return sendJson(res, 200, writes.settings());
+    if (reports && req.method === 'GET' && pathname === '/api/report.csv') {
+      reports.csv(res, searchParams).catch((error) => {
+        if (res.headersSent) { res.destroy(); return; }
+        sendJson(res, error.status && error.status < 500 ? error.status : 500, { error: error.status ? error.message : 'The report failed.', code: error.code });
+      });
+      return;
+    }
+    if (reports && reading && pathname === '/api/report/coverage') return sendJson(res, 200, reports.coverage());
     if (pathname === '/api/health' && reading) {
       const collector = probe.health();
       if (state.restoring) return sendJson(res, 200, { ok: true, restoring: true, collector });
@@ -449,7 +458,8 @@ async function main() {
       return result;
     },
   };
-  const server = createServer({ probe, state, api, suite, writes });
+  const reports = createReports({ store, notes, timezone });
+  const server = createServer({ probe, state, api, suite, writes, reports });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
