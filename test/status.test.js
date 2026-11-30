@@ -184,3 +184,11 @@ test('an incident kept open by repeated stalls after a Down is never shown as Wo
   assert.deepEqual(stalling.map((s) => s.t), [], 'never "working" while it keeps stalling');
   assert.ok(seen.filter((s) => s.t >= 240 && s.t <= 590).every((s) => s.status === 'unreliable'));
 });
+
+test('tuned "Down" silence applies, and returning it to the default reaches the tracker', () => {
+  const w = world({ to: 400, outcome: (t, k) => (INTERNET.includes(t) && k >= 100 && k < 160 ? 'lost' : 'ok') });
+  const tracker = createStatusTracker({ internet: INTERNET, options: { downSilenceS: 45 } });
+  assert.notEqual(at(walk(w, 60, 136, { tracker }), 136).status, 'down', '36 s silent, 45 s tuned');
+  tracker.setOptions({});
+  assert.equal(at(walk(w, 138, 138, { tracker }), 138).status, 'down', 'back to the 30 s default');
+});

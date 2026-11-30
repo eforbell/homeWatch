@@ -17,7 +17,10 @@ const { createDnsProbe, createWebProbe } = require('./lib/dns-web');
 const { createFirstHop } = require('./lib/first-hop');
 const { createPublisher } = require('./lib/publish');
 const { createApi } = require('./lib/api');
-const { createStatusTracker } = require('./lib/status');
+const crypto = require('crypto');
+const { createNotes } = require('./lib/notes');
+const { createSettings } = require('./lib/settings');
+const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
 const { createPingProbe } = require('./lib/ping-probe');
 const { createStore } = require('./lib/store');
@@ -132,13 +135,66 @@ function sendJson(res, status, body) {
 // /api/health is open (Home Base probes it over the socket without identity) and minimal: whether the
 // collector is running, never addresses or verdicts. It is healthy whatever the WAN is doing, and while a
 // restore is being rebuilt (state.restoring): the app is working, and Home Base's restore waits for readiness.
+// A JSON request body, at most `limit` bytes. Rejects with { status, message } on anything else.
+function readJson(req, limit = 8192) {
+  return new Promise((resolve, reject) => {
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { reject({ status: 415, message: 'Send JSON.' }); return; }
+    let size = 0;
+    let tooLarge = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (tooLarge) return; // drained, not kept, so the 413 still reaches the client
+      if (size > limit) { tooLarge = true; chunks.length = 0; reject({ status: 413, message: 'Too large.' }); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) return;
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { reject({ status: 400, message: 'Not valid JSON.' }); }
+    });
+    req.on('error', () => reject({ status: 400, message: 'The request broke off.' }));
+  });
+}
+
+// In local mode nobody is signed in, so a write needs ADMIN_TOKEN (at least 16 characters, sent as X-Admin-Token);
+// without one configured, local mode is read-only. Tailnet mode's gate has already checked the parent role and the
+// origin. The comparison is of SHA-256 digests: equal lengths whatever was sent, so timingSafeEqual never throws.
+const MIN_ADMIN_TOKEN = 16;
+function localWriteAllowed(req, env = process.env) {
+  const expected = String(env.ADMIN_TOKEN || '');
+  if (expected.length < MIN_ADMIN_TOKEN) return false;
+  const digest = (v) => crypto.createHash('sha256').update(String(v)).digest();
+  return crypto.timingSafeEqual(digest(req.headers['x-admin-token'] || ''), digest(expected));
+}
+
 // api (lib/api.js): status() and history({ from, to }) for the page. suite (lib/suite-identity.js): who may ask;
-// every request passes its gate first (local mode lets everything through).
-function createServer({ probe, state = {}, api = null, suite = null }) {
+// every request passes its gate first (local mode lets everything through). writes: notes and settings
+// ({ notes(query), addNote(body, who), removeNote(id, who), settings(), updateSettings(body, who) }).
+function createServer({ probe, state = {}, api = null, suite = null, writes = null }) {
   return http.createServer((req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
-    if (suite && !suite.gate(req, res, pathname)) return;
+    const who = suite ? suite.gate(req, res, pathname) : { local: true };
+    if (!who) return;
     const reading = req.method === 'GET' || req.method === 'HEAD';
+    if (writes && pathname.startsWith('/api/') && !reading) {
+      if (who.local && !localWriteAllowed(req)) {
+        return sendJson(res, 403, { error: 'Changes need a household sign-in (or ADMIN_TOKEN in local mode).', code: 'read_only' });
+      }
+      // While a restore rebuilds, live/ is being replaced: a write now would put the old notes or settings back.
+      if (state.restoring) return sendJson(res, 503, { error: 'Home Watch is restoring a backup; try again in a minute.', code: 'restoring' });
+      return handleWrite(req, res, pathname, who, writes);
+    }
+    if (pathname === '/api/me' && reading) {
+      return sendJson(res, 200, who.local
+        // The page can't know ADMIN_TOKEN (it's for API clients), so in local mode the page never offers changes.
+        ? { mode: 'local', canWrite: false, name: null, role: null }
+        : { mode: 'tailnet', canWrite: who.role === 'parent', name: who.name ?? null, role: who.role ?? null });
+    }
+    if (writes && reading && pathname === '/api/notes') {
+      const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
+      return sendJson(res, 200, { notes: writes.notes({ from: num('from'), to: num('to') }) });
+    }
+    if (writes && reading && pathname === '/api/settings') return sendJson(res, 200, writes.settings());
     if (pathname === '/api/health' && reading) {
       const collector = probe.health();
       if (state.restoring) return sendJson(res, 200, { ok: true, restoring: true, collector });
@@ -214,6 +270,35 @@ function acquireLock(lockPath, pid = process.pid) {
   throw new Error(`${lockPath}: could not take the instance lock`);
 }
 
+const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
+
+async function handleWrite(req, res, pathname, who, writes) {
+  const by = who.local ? 'admin' : (who.name || who.login || null);
+  try {
+    if (pathname === '/api/notes' && req.method === 'POST') {
+      const result = await writes.addNote(await readJson(req), { by });
+      return sendJson(res, result.error ? 400 : 201, result);
+    }
+    const note = NOTE_PATH.exec(pathname);
+    if (note && req.method === 'DELETE') {
+      const result = await writes.removeNote(note[1], { by });
+      return sendJson(res, result.error ? 404 : 200, result);
+    }
+    if (pathname === '/api/settings' && req.method === 'PUT') {
+      const result = await writes.updateSettings(await readJson(req), { by });
+      return sendJson(res, result.error ? 400 : 200, result);
+    }
+    return sendJson(res, 404, { error: 'not found' });
+  } catch (error) {
+    if (error && error.status) {
+      if (error.status === 413) res.setHeader('connection', 'close');
+      return sendJson(res, error.status, { error: error.message });
+    }
+    console.warn(`[home-watch] ${req.method} ${pathname} failed: ${error.message}`);
+    return sendJson(res, 500, { error: 'That failed; nothing was changed.' });
+  }
+}
+
 // Takes the instance lock, then replaces a stale socket (never a live one, never another kind of file) and
 // listens. Resolves to a release function for the lock.
 async function listen(server, target, onListening) {
@@ -280,7 +365,11 @@ async function main() {
   const probe = createPingProbe({ targets: withHop(lastHop?.address), python: process.env.PYTHON || 'python3' });
   const internet = targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
   const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
-  const config = { node, targets: { gateway, firstHop: 'isp-first-hop', internet }, settings: DEFAULT_SETTINGS };
+  // Tuned thresholds (live/settings.json) apply over the defaults; the classifier reads config.settings on every
+  // pass, so a change applies from the next one.
+  const settings = createSettings({ file: path.join(store.paths.liveDir, 'settings.json'), defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  const notes = createNotes({ file: path.join(store.paths.liveDir, 'notes.json') });
+  const config = { node, targets: { gateway, firstHop: 'isp-first-hop', internet }, settings: settings.classify() };
   const gatewayAddress = targets.find((t) => t.label === 'lan-gateway')?.address ?? null;
   // Discovery passes in flight (and later the upkeep passes): shutdown waits for them before closing the store.
   const running = new Set();
@@ -289,7 +378,8 @@ async function main() {
   const record = (rec) => collector.record(rec);
   const firstHop = createFirstHop({
     gateway: gatewayAddress,
-    pin: process.env.FIRST_HOP_PIN || null,
+    // A pin (or "automatic") chosen on the page wins over FIRST_HOP_PIN from the environment.
+    pin: settings.pinChosen() ? settings.firstHopPin() : (process.env.FIRST_HOP_PIN || null),
     initial: lastHop,
     incidentOpen: () => collector.internetIncidentOpen(),
     record,
@@ -298,7 +388,7 @@ async function main() {
       console.log(`[home-watch] ISP first hop: ${address ? 'found' : 'none'}`);
     },
   });
-  const tracker = createStatusTracker({ settings: DEFAULT_SETTINGS, internet, gateway: 'lan-gateway' });
+  const tracker = createStatusTracker({ settings: config.settings, internet, gateway: 'lan-gateway', options: settings.status() });
   let api = null;
   const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }),
     onEvaluate: (result, at) => tracker.update(result, at, { lastProblem: api ? api.lastProblem() : null }), onEvent: (e) => {
@@ -323,7 +413,43 @@ async function main() {
 
   api = createApi({ collector, tracker, store, probe, timezone });
   const state = { restoring: false };
-  const server = createServer({ probe, state, api, suite });
+  // Notes and settings: every write goes through the store's one queue and is published with a snapshot at once; a
+  // settings change is also recorded in the raw context (for a later change-by-change rebuild).
+  const publishSoon = () => publisher.publish().catch((error) => console.warn(`[home-watch] publishing after a change failed: ${error.message}`));
+  // Applies the saved settings everywhere they're read: the classifier and collector (config.settings, read on every
+  // pass), the household answer, and, when asked, the first-hop pin.
+  function applySettings({ pin = false } = {}) {
+    config.settings = settings.classify();
+    tracker.setOptions({ ...STATUS_DEFAULTS, ...settings.status() });
+    if (pin) {
+      firstHop.setPin(settings.pinChosen() ? settings.firstHopPin() : (process.env.FIRST_HOP_PIN || null));
+      track(firstHop.discover('pin').catch(() => {}));
+    }
+  }
+  const writes = {
+    notes: (query) => notes.list(query),
+    addNote: async (body, { by }) => {
+      const result = await store.queue(async () => notes.add({ at: body.at, text: body.text }, { by }));
+      if (!result.error) publishSoon();
+      return result;
+    },
+    removeNote: async (id) => {
+      const result = await store.queue(async () => notes.remove(id));
+      if (!result.error) publishSoon();
+      return result;
+    },
+    settings: () => ({ ...settings.describe(), firstHop: { ...firstHop.current(), seen: firstHop.seenOnRoute() } }),
+    updateSettings: async (body, { by }) => {
+      const result = await store.queue(async () => settings.update({ values: body.values || {}, firstHopPin: body.firstHopPin },
+        { by, pinAllowed: (address) => firstHop.seenOnRoute().includes(address) }));
+      if (result.error || !Object.keys(result.changed).length) return result;
+      applySettings({ pin: 'firstHopPin' in result.changed });
+      store.appendRaw({ type: 'settings', wall: Date.now() / 1000, by, changed: result.changed, values: config.settings, status: settings.status(), firstHopPin: settings.firstHopPin() });
+      publishSoon();
+      return result;
+    },
+  };
+  const server = createServer({ probe, state, api, suite, writes });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
@@ -338,6 +464,10 @@ async function main() {
     state.restoring = true;
     const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS).finally(() => { state.restoring = false; });
     console.log(`[home-watch] restore done: ${rebuilt.incidents} incident(s) and ${rebuilt.minutes} minute(s) rebuilt since the snapshot`);
+    // live/ now holds the backup's notes and settings: read them again, so nothing older overwrites them.
+    notes.reload();
+    settings.reload();
+    applySettings({ pin: true });
   }
   await collector.start();
   probe.start();

@@ -63,6 +63,27 @@
       <div class="incidents" id="incidents"><p class="fine">Loading…</p></div>
     </section>
 
+    <section class="card" aria-labelledby="notes-title">
+      <h2 class="section-title" id="notes-title">Notes</h2>
+      <p class="fine">Things worth remembering on the timeline: a new modem, a call with the ISP, a technician's visit.</p>
+      <form class="note-form hidden" id="note-form">
+        <label class="field"><span>When (household time)</span><input type="datetime-local" id="note-at" required></label>
+        <label class="field grow"><span>Note</span><input type="text" id="note-text" maxlength="500" required placeholder="New modem installed"></label>
+        <button type="submit" class="btn-primary">Add note</button>
+      </form>
+      <p class="fine form-msg" id="note-msg" aria-live="polite"></p>
+      <div class="notes" id="notes"><p class="fine">Loading…</p></div>
+    </section>
+
+    <section class="card hidden" id="settings-card" aria-labelledby="settings-title">
+      <details>
+        <summary><h2 class="section-title" id="settings-title">Settings</h2></summary>
+        <p class="fine">Changes apply from now on; past incidents keep the thresholds they were judged with.</p>
+        <form id="settings-form" class="settings-form"></form>
+        <p class="fine form-msg" id="settings-msg" aria-live="polite"></p>
+      </details>
+    </section>
+
     <p class="fine footer">Pings every second to the router, the ISP's first router and three public DNS providers, plus DNS and website checks. Times are household time.</p>
   </main>
 

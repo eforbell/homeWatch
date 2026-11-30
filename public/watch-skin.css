@@ -92,4 +92,32 @@ body { background: var(--bg); color: var(--text); font-family: var(--font-sans);
 .incident-detail th:first-child, .incident-detail td:first-child { text-align: left; }
 .more { margin-top: 8px; background: transparent; border: 1px solid var(--border); border-radius: var(--radius-pill); color: var(--text);
   font: inherit; font-size: 0.9rem; padding: 8px 16px; min-height: 40px; cursor: pointer; justify-self: start; }
+/* Notes and settings */
+.note-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-top: 10px; }
+.field { display: grid; gap: 4px; font-size: 0.8rem; color: var(--muted); }
+.field.grow { flex: 1 1 220px; }
+.field input, .field select { font: inherit; font-size: 1rem; color: var(--text); background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 8px 10px; min-height: 40px; box-sizing: border-box; width: 100%; }
+.btn-primary { font: inherit; font-size: 0.95rem; border: 0; border-radius: var(--radius-pill); padding: 10px 18px; min-height: 42px;
+  background: var(--accent-solid); color: var(--accent-solid-ink); cursor: pointer; }
+.btn-text { font: inherit; font-size: 0.8rem; background: transparent; border: 0; color: var(--muted); cursor: pointer; padding: 4px 6px; }
+.btn-text:hover { color: var(--bad); }
+.form-msg { min-height: 1em; }
+.form-msg.bad { color: var(--bad); }
+.notes { display: grid; margin-top: 6px; }
+.note { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
+.note .note-when { grid-column: 1 / -1; }
+@media (min-width: 640px) { .note { grid-template-columns: auto 1fr auto; } .note .note-when { grid-column: auto; } }
+.note:last-child { border-bottom: 0; }
+.note-when { font-family: var(--font-mono); font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+.note-text { overflow-wrap: anywhere; }
+details > summary { list-style: none; cursor: pointer; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary .section-title::after { content: ' ▸'; }
+details[open] > summary .section-title::after { content: ' ▾'; }
+.settings-form { display: grid; gap: 12px; margin-top: 10px; }
+@media (min-width: 640px) { .settings-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.settings-form .field small { color: var(--dim); }
+.settings-form .actions { grid-column: 1 / -1; }
+.strip .note-mark { stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 3 3; }
 .hidden { display: none !important; }

@@ -391,3 +391,11 @@ test('a burst of held replies released just after the quorum recovers belongs to
   assert.ok(inc);
   assert.ok(inc.lateBursts.some((b) => b.target === '1.1.1.1' && b.count >= 5), JSON.stringify(inc.lateBursts));
 });
+
+test('a tuned late threshold judges replies by their RTT, whatever the ledger labelled them', () => {
+  // 2.5 s replies on two internet targets for 10 s: late under the 2 s default, on time with lateMs 3000.
+  const records = ledger({ to: 200, outcome: (t, k) => (['1.1.1.1', '8.8.8.8'].includes(t) && between(k, 100, 110) ? 2500 : 'ok') });
+  assert.equal(internetIncidents(run(records, 200)).length, 1);
+  const tuned = { ...CONFIG, settings: { lateMs: 3000 } };
+  assert.equal(internetIncidents(run(records, 200, tuned)).length, 0);
+});

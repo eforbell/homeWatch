@@ -49,6 +49,15 @@
     return r < 90 ? `${r} s` : `${Math.round(r / 60)} min`;
   }
 
+  // Writes: JSON from this page (same origin), which the sign-in gate requires.
+  async function sendJson(method, url, body) {
+    const res = await fetch(url, { method, credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: body == null ? undefined : JSON.stringify(body) });
+    let data = {};
+    try { data = await res.json(); } catch { /* empty */ }
+    if (!res.ok) throw Object.assign(new Error(data.error || `${res.status}`), { status: res.status, body: data });
+    return data;
+  }
+
   async function getJson(url) {
     const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
     if (!res.ok) {
@@ -176,6 +185,13 @@
     }
     if (current.length) segments.push(current);
     node.append(svg('path', { class: 'line', d: segments.map((seg) => `M${seg.join('L')}`).join(' ') }));
+    for (const note of notesCache.filter((n) => n.at >= body.from && n.at <= body.to)) {
+      const mark = svg('line', { class: 'note-mark', x1: x(note.at), x2: x(note.at), y1: pad.t, y2: H - pad.b });
+      const title = svg('title');
+      title.textContent = `${clock(note.at)}: ${note.text}`;
+      mark.append(title);
+      node.append(mark);
+    }
     const ticks = W < 420 ? (hours <= 1 ? 3 : 4) : (hours <= 1 ? 4 : 6);
     for (let i = 0; i <= ticks; i += 1) {
       const t = body.from + ((body.to - body.from) * i) / ticks;
@@ -289,6 +305,132 @@
     return out;
   }
 
+  // ── Notes and settings ───────────────────────────────────────────────────────────────────────────────
+  let me = { canWrite: false };
+  let notesCache = [];
+  function say(id, text, bad = false) {
+    $(id).textContent = text;
+    $(id).classList.toggle('bad', bad);
+  }
+  // Note times are household time, like everything else on the page (not the viewing device's zone).
+  function wallParts(t) {
+    const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    return Object.fromEntries(fmt.formatToParts(new Date(t * 1000)).map((p) => [p.type, p.value]));
+  }
+  function localInputValue(t) {
+    const p = wallParts(t);
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+  }
+  // "YYYY-MM-DDTHH:MM" in household time -> epoch seconds: guess it as UTC, then correct by the zone's offset there
+  // (twice, so a guess on the other side of a DST change settles).
+  function householdEpoch(value) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value || '');
+    if (!m) return NaN;
+    const wanted = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000;
+    let t = wanted;
+    for (let i = 0; i < 2; i += 1) {
+      const p = wallParts(t);
+      const shown = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute) / 1000;
+      t += wanted - shown;
+    }
+    return t;
+  }
+
+  function renderNotes() {
+    if (!notesCache.length) {
+      $('notes').replaceChildren(el('p', { class: 'fine' }, 'No notes yet.'));
+      return;
+    }
+    $('notes').replaceChildren(...notesCache.map((n) => {
+      const row = el('div', { class: 'note' });
+      row.append(el('span', { class: 'note-when' }, when(n.at)), el('span', { class: 'note-text' }, n.text));
+      if (me.canWrite) {
+        const del = el('button', { type: 'button', class: 'btn-text', 'aria-label': `Delete the note from ${when(n.at)}` }, 'Delete');
+        del.addEventListener('click', async () => {
+          if (!window.confirm('Delete this note?')) return;
+          try { await sendJson('DELETE', `api/notes/${encodeURIComponent(n.id)}`); await loadNotes(); } catch (error) { say('note-msg', error.message, true); }
+        });
+        row.append(del);
+      } else {
+        row.append(el('span'));
+      }
+      return row;
+    }));
+  }
+  async function loadNotes() {
+    try {
+      notesCache = (await getJson('api/notes')).notes;
+      renderNotes();
+    } catch { /* next pass */ }
+  }
+
+  async function loadSettings({ quiet = false } = {}) {
+    let body;
+    try { body = await getJson('api/settings'); } catch { return; }
+    const form = $('settings-form');
+    const fields = body.tunables.map((t) => {
+      const label = el('label', { class: 'field' });
+      const input = el('input', { type: 'number', name: t.key, min: String(t.min), max: String(t.max), step: 'any', value: String(t.value), required: '' });
+      label.append(el('span', {}, `${t.label} (${t.unit})`), input, el('small', {}, `Default ${t.default} ${t.unit}; ${t.min} to ${t.max}`));
+      return label;
+    });
+    const pin = el('label', { class: 'field' });
+    const select = el('select', { name: 'firstHopPin' });
+    select.append(el('option', { value: '' }, 'Automatic (the hop answering at TTL 2)'));
+    for (const address of new Set([...(body.firstHop?.seen || []), ...(body.firstHopPin ? [body.firstHopPin] : [])])) {
+      const option = el('option', { value: address }, `Pin ${address}`);
+      if (address === body.firstHopPin) option.selected = true;
+      select.append(option);
+    }
+    pin.append(el('span', {}, 'ISP first hop'), select, el('small', {}, body.firstHop?.address ? `In use: ${body.firstHop.address}` : 'None found yet'));
+    const actions = el('div', { class: 'actions' });
+    const save = el('button', { type: 'submit', class: 'btn-primary' }, 'Save settings');
+    actions.append(save);
+    form.replaceChildren(...fields, pin, actions);
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const values = {};
+      for (const t of body.tunables) {
+        const v = Number(form.elements[t.key].value);
+        if (v !== t.value) values[t.key] = v;
+      }
+      const pinChoice = form.elements.firstHopPin.value || null;
+      const change = { values };
+      if (pinChoice !== (body.firstHopPin || null)) change.firstHopPin = pinChoice;
+      try {
+        const result = await sendJson('PUT', 'api/settings', change);
+        const n = Object.keys(result.changed || {}).length;
+        say('settings-msg', n ? `Saved ${n} change${n === 1 ? '' : 's'}.` : 'Nothing changed.');
+        loadSettings({ quiet: true });
+      } catch (error) { say('settings-msg', error.message, true); }
+    };
+    if (body.updatedAt && !quiet) say('settings-msg', `Last changed ${when(body.updatedAt)}${body.by ? ` by ${body.by}` : ''}.`);
+  }
+
+  async function loadMe() {
+    try { me = await getJson('api/me'); } catch { me = { canWrite: false }; }
+    if (!timezone) { try { timezone = (await getJson('api/status')).timezone; } catch { /* the device's zone until then */ } }
+    $('note-form').classList.toggle('hidden', !me.canWrite);
+    $('settings-card').classList.toggle('hidden', !me.canWrite);
+    if (me.canWrite) {
+      $('note-at').value = localInputValue(Date.now() / 1000);
+      loadSettings();
+    }
+    renderNotes();
+  }
+  $('note-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const at = householdEpoch($('note-at').value);
+    try {
+      await sendJson('POST', 'api/notes', { at, text: $('note-text').value });
+      $('note-text').value = '';
+      $('note-at').value = localInputValue(Date.now() / 1000);
+      say('note-msg', 'Note added.');
+      await loadNotes();
+      getJson(`api/series?hours=${hours}`).then(renderStrip).catch(() => {});
+    } catch (error) { say('note-msg', error.message, true); }
+  });
+
   // ── Refresh ──────────────────────────────────────────────────────────────────────────────────────────
   async function refreshStatus() {
     try { renderStatus(await getJson('api/status')); } catch (error) {
@@ -308,6 +450,7 @@
   }
   async function refreshSlow() {
     try {
+      await loadNotes();
       const [series, heat, incidents] = await Promise.all([getJson(`api/series?hours=${hours}`), getJson('api/heatmap?days=14'), getJson('api/incidents?days=7')]);
       timezone = timezone || series.timezone;
       renderStrip(series);
@@ -341,5 +484,6 @@
     slow = setInterval(refreshSlow, 60000);
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else start(); });
+  loadMe();
   if (!document.hidden) start();
 }());
