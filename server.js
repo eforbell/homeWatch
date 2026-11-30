@@ -180,6 +180,8 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       if (who.local && !localWriteAllowed(req)) {
         return sendJson(res, 403, { error: 'Changes need a household sign-in (or ADMIN_TOKEN in local mode).', code: 'read_only' });
       }
+      // While a restore rebuilds, live/ is being replaced: a write now would put the old notes or settings back.
+      if (state.restoring) return sendJson(res, 503, { error: 'Home Watch is restoring a backup; try again in a minute.', code: 'restoring' });
       return handleWrite(req, res, pathname, who, writes);
     }
     if (pathname === '/api/me' && reading) {
@@ -411,8 +413,8 @@ async function main() {
 
   api = createApi({ collector, tracker, store, probe, timezone });
   const state = { restoring: false };
-  // Notes and settings: every write goes through the store's one queue, is recorded in the raw context (settings, so
-  // a rebuild after a restore uses the thresholds in force then), and is published with a snapshot at once.
+  // Notes and settings: every write goes through the store's one queue and is published with a snapshot at once; a
+  // settings change is also recorded in the raw context (for a later change-by-change rebuild).
   const publishSoon = () => publisher.publish().catch((error) => console.warn(`[home-watch] publishing after a change failed: ${error.message}`));
   // Applies the saved settings everywhere they're read: the classifier and collector (config.settings, read on every
   // pass), the household answer, and, when asked, the first-hop pin.

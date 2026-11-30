@@ -184,6 +184,9 @@ test('a token with a different byte length is refused, not a crash; 413 and 415 
       assert.equal((await call('POST', '/api/notes', { ...admin, 'content-type': 'text/plain' }, { text: 'x' })).status, 415);
       assert.equal((await call('GET', '/api/health')).status, 200, 'still serving');
     });
+    await withServer({ writes: writesFor(tmp()), state: { restoring: true } }, async (call) => {
+      assert.equal((await call('POST', '/api/notes', { ...JSON_HEADERS, 'x-admin-token': 'abcdefghijklmnop' }, { text: 'x' })).status, 503, 'no writes while restoring');
+    });
     process.env.ADMIN_TOKEN = 'short';
     await withServer({ writes: writesFor(tmp()) }, async (call) => {
       assert.equal((await call('POST', '/api/notes', { ...JSON_HEADERS, 'x-admin-token': 'short' }, { text: 'x' })).status, 403, 'a token under 16 characters is no token');
