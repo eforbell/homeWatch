@@ -514,3 +514,18 @@ test('a first hop answering again as before stays out of the events file', async
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('/api/health answers 200 while a restore is being rebuilt, even before the collector starts', async () => {
+  const state = { restoring: true };
+  const server = createServer({ probe: { health: () => ({ alive: false, lastSampleAgeS: null }) }, state });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/health`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).restoring, true);
+    state.restoring = false;
+    assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/api/health`)).status, 503);
+  } finally {
+    server.close();
+  }
+});
