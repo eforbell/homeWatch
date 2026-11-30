@@ -110,3 +110,15 @@ test('tailnet mode takes writes only as JSON from its own origin, and only from 
     assert.equal((await call('POST', '/api/notes', { ...as('u-parent', 'parent@example.com'), ...json })).status, 404, 'a parent gets through the gate (no such route yet)');
   });
 });
+
+test('other spellings of an API path never get past the gate or reach a route; POST to the probe is no exception', async () => {
+  await withServer(createSuiteIdentity(TAILNET, { reader: snapshotOf([PARENT]) }), async (call) => {
+    for (const path of ['/API/status', '/api/status/', '/%61pi/status', '/api/%2e%2e/api/status', '//api/status']) {
+      const res = await call('GET', path);
+      assert.ok([403, 404].includes(res.status), `${path}: ${res.status}`);
+      assert.doesNotMatch(res.text, /"ready":true/, path);
+    }
+    const posted = await call('POST', '/api/health');
+    assert.equal(posted.status, 403, 'a POST to the probe goes through the gate (and its mutation guard)');
+  });
+});
