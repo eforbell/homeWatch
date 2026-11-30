@@ -100,3 +100,50 @@ test('the server routes api/status and api/history; history refuses a backwards 
     server.close();
   }
 });
+
+test('the page\'s compact reads: per-minute series, the hour-by-day heatmap, the incident list newest first', async () => {
+  const { api, advance, collector, store } = await setup();
+  advance(T0 + 900, (label, t) => INTERNET.includes(label) && ((t >= T0 + 100 && t < T0 + 110) || (t >= T0 + 400 && t < T0 + 420)));
+  await store.flush();
+  const series = api.series({ hours: 1 });
+  assert.ok(series.points.length >= 5);
+  const stalled = series.points.filter((p) => p.impairedS > 0);
+  assert.ok(stalled.length >= 2);
+  assert.ok(series.points.every((p) => p.loss == null || (p.loss >= 0 && p.loss <= 1)));
+  assert.equal(api.series({ hours: 999 }).to - api.series({ hours: 999 }).from, 48 * 3600, 'capped at 48 hours');
+  const heat = api.heatmap({ days: 14 });
+  assert.equal(heat.timezone, 'America/New_York');
+  assert.equal(heat.days[0].hours.length, 24);
+  const total = heat.days.flatMap((d) => d.hours).reduce((n, h) => n + h.impairedMin, 0);
+  assert.ok(total > 0.4, `${total} impaired minutes`);
+  const list = api.incidents({ days: 7 }).incidents;
+  assert.equal(list.length, 2);
+  assert.ok(list[0].start > list[1].start, 'newest first');
+  await collector.stop();
+});
+
+test('static files: the page and its assets; nothing outside public/, no dot-files, no traversal', async () => {
+  const server = createServer({ probe: { health: () => ({ alive: true, lastSampleAgeS: 0 }) }, api: null });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const page = await fetch(`${base}/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-type'), /text\/html/);
+    assert.equal(page.headers.get('cache-control'), 'no-cache');
+    assert.match(await page.text(), /<title>Home Watch<\/title>/);
+    for (const [file, type] of [['app.js', /javascript/], ['watch-skin.css', /text\/css/], ['favicon.svg', /svg/]]) {
+      const res = await fetch(`${base}/${file}`);
+      assert.equal(res.status, 200, file);
+      assert.match(res.headers.get('content-type'), type);
+    }
+    for (const bad of ['/../server.js', '/%2e%2e/server.js', '/.env', '/lib/api.js', '/public/app.js', '/app.js/', '/nope.js', '/package.json']) {
+      assert.equal((await fetch(`${base}${bad}`)).status, 404, bad);
+    }
+    const fonts = await fetch(`${base}/sovereign-fonts.css`);
+    assert.equal(fonts.status, 200);
+    assert.match(await fonts.text(), /@import url\('https:\/\/fonts\.googleapis\.com/);
+  } finally {
+    server.close();
+  }
+});
