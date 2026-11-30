@@ -458,7 +458,7 @@ async function main() {
       return result;
     },
   };
-  const reports = createReports({ store, notes, timezone });
+  const reports = createReports({ store, notes, timezone, internet, state });
   const server = createServer({ probe, state, api, suite, writes, reports });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
