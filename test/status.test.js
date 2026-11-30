@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { DEFAULT_SETTINGS, analyze } = require('../lib/classify');
-const { createStatusTracker } = require('../lib/status');
+const { createStatusTracker, liveSilence } = require('../lib/status');
 const { duration, statusText } = require('../lib/status-text');
 
 const T0 = 1_800_000_000; // 2027-01-15 08:00 UTC
@@ -132,4 +132,38 @@ test('the words: fixed sentences in the household timezone', () => {
     /Last problem: 10:42 am today, 30 s\./);
   assert.equal(statusText({ status: 'not_measuring', at: now }).tone, 'unknown');
   assert.deepEqual([duration(45), duration(120), duration(3900)], ['45 s', '2 minutes', '1 hour 5 minutes']);
+});
+
+test('after a long outage the page says "Back since ..., after N down", not a run of stalls', () => {
+  const seen = walk(world({ to: 900, outcome: (t, k) => (INTERNET.includes(t) && k >= 100 && k < 400 ? 'lost' : 'ok') }), 60, 800);
+  assert.ok(seen.some((s) => s.status === 'down'));
+  const after = seen.filter((s) => s.t > 410);
+  assert.ok(after.every((s) => s.status === 'working'), [...new Set(after.map((s) => s.status))].join(','));
+  assert.equal(after[0].recovery.kind, 'down');
+  assert.ok(after[0].recovery.sinceS > 280 && after[0].recovery.sinceS < 340, `${after[0].recovery.sinceS}`);
+});
+
+test('"stalling right now" needs live evidence: never while an incident only waits out its close', () => {
+  const seen = walk(world({ to: 400, outcome: (t, k) => (INTERNET.includes(t) && k >= 100 && k < 120 ? 'lost' : 'ok') }), 60, 200);
+  const tail = seen.filter((s) => s.t >= 124 && s.t <= 148);
+  assert.ok(tail.length > 5);
+  assert.ok(tail.every((s) => s.mode !== 'stalling_now'), tail.map((s) => `${s.t}:${s.status}/${s.mode}`).join(' '));
+});
+
+test('an Unreliable recovery line shows for 30 minutes after the run ends', () => {
+  const stalls = (t, k) => (INTERNET.includes(t) && ((k >= 100 && k < 108) || (k >= 160 && k < 168)) ? 'lost' : 'ok');
+  const seen = walk(world({ to: 3400, outcome: stalls }), 60, 3300);
+  const firstWorking = seen.find((s) => s.t > 240 && s.status === 'working');
+  assert.equal(firstWorking.recovery.kind, 'unreliable');
+  const shown = seen.filter((s) => s.status === 'working' && s.recovery);
+  const span = shown[shown.length - 1].t - shown[0].t;
+  assert.ok(span >= 1790 && span <= 1810, `shown for ${span} s`);
+});
+
+test('silence counts measured time only: a sender gap doesn\'t make a target look silent', () => {
+  const timeline = { known: [[T0, T0 + 100], [T0 + 500, T0 + 503]], replies: [{ wall: T0 + 99, rttMs: 20 }] };
+  // Two seconds into a new measured stretch, the last reply (before the gap) is 403 s old: silence is 2 s.
+  assert.ok(Math.abs(liveSilence(timeline, T0 + 502) - 2) < 1e-9);
+  assert.equal(liveSilence(timeline, T0 + 300), null, 'not measured now');
+  assert.ok(Math.abs(liveSilence(timeline, T0 + 99.5) - 0.5) < 1e-9, 'within a stretch: since the last reply');
 });
