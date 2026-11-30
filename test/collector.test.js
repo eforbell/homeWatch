@@ -107,6 +107,7 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
   assert.ok(restarted);
   assert.equal(restarted.at, T0 + 150);
   assert.equal(restarted.incident.closedAt, T0 + 150);
+  assert.equal(restarted.incident.end, T0 + 150, 'still impaired at the heartbeat');
   assert.equal(journal.filter((e) => e.event === 'clip_job').length, 1);
   assert.equal(journal.filter((e) => e.event === 'open').length, 1, 'the rebuilt classifier does not open it again');
   const gap = store.readEvents().find((e) => e.type === 'unmeasured' && e.reason === 'service_restart');
