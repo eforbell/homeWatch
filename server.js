@@ -18,6 +18,7 @@ const { createFirstHop } = require('./lib/first-hop');
 const { createPublisher } = require('./lib/publish');
 const { createApi } = require('./lib/api');
 const { createStatusTracker } = require('./lib/status');
+const { createSuiteIdentity } = require('./lib/suite-identity');
 const { createPingProbe } = require('./lib/ping-probe');
 const { createStore } = require('./lib/store');
 
@@ -131,10 +132,12 @@ function sendJson(res, status, body) {
 // /api/health is open (Home Base probes it over the socket without identity) and minimal: whether the
 // collector is running, never addresses or verdicts. It is healthy whatever the WAN is doing, and while a
 // restore is being rebuilt (state.restoring): the app is working, and Home Base's restore waits for readiness.
-// api (lib/api.js): status() and history({ from, to }) for the page.
-function createServer({ probe, state = {}, api = null }) {
+// api (lib/api.js): status() and history({ from, to }) for the page. suite (lib/suite-identity.js): who may ask;
+// every request passes its gate first (local mode lets everything through).
+function createServer({ probe, state = {}, api = null, suite = null }) {
   return http.createServer((req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
+    if (suite && !suite.gate(req, res, pathname)) return;
     const reading = req.method === 'GET' || req.method === 'HEAD';
     if (pathname === '/api/health' && reading) {
       const collector = probe.health();
@@ -264,6 +267,8 @@ function storeConfig(env = process.env) {
 
 async function main() {
   loadEnvFile();
+  // Checked first: a bad identity configuration refuses to start rather than starting open.
+  const suite = createSuiteIdentity();
   const targets = probeTargets();
   const { dir, timezone, node } = storeConfig();
   const store = createStore({ dir, timezone, node });
@@ -318,11 +323,11 @@ async function main() {
 
   api = createApi({ collector, tracker, store, probe, timezone });
   const state = { restoring: false };
-  const server = createServer({ probe, state, api });
+  const server = createServer({ probe, state, api, suite });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
-    console.log(`[home-watch] listening on ${where}; probing ${targets.map((t) => t.label).join(', ')}`);
+    console.log(`[home-watch] listening on ${where} (${suite.mode} identity); probing ${targets.map((t) => t.label).join(', ')}`);
   });
   // A restore (history/ replaced by Home Base) is handled first: its snapshot becomes live/, and everything after
   // it is rebuilt from raw/. Then the collector's own recovery (journal, restart gap, rebuild of the window) runs,
