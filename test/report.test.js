@@ -17,7 +17,11 @@ const { createSuiteIdentity } = require('../lib/suite-identity');
 const { createServer } = require('../server');
 
 const made = [];
-test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+const stores = [];
+test.after(async () => {
+  await Promise.all(stores.map((s) => s.close().catch(() => {})));
+  for (const d of made) fs.rmSync(d, { recursive: true, force: true });
+});
 
 const T0 = 1_800_000_000;
 // Addresses that must never reach a report (the LAN gateway, the ISP first hop, a configured non-well-known
@@ -36,6 +40,7 @@ async function world() {
   made.push(dir);
   const clock = { now: T0 };
   const store = createStore({ dir, timezone: 'America/New_York', node: 'n1', flushMs: 0, syncMs: 0 });
+  stores.push(store);
   const probe = new EventEmitter();
   probe.health = () => ({ alive: true, lastSampleAgeS: 0 });
   probe.targets = () => TARGETS;
@@ -215,4 +220,74 @@ test('the gate lets a report download through only when it comes from Home Watch
     assert.equal((await call(`/api/status`, { ...who, 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'same-origin' })).status, 403, 'other API paths stay refused');
     assert.equal((await call(p, { 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'same-origin' })).status, 403, 'still signed in');
   });
+});
+
+test('review fixes: exact 7-day limit, a future range, restoring, a stopped reader, stable target numbers, contiguous raw days', async () => {
+  const { reports, end, store, notes, dir } = await world();
+  await serve({ reports }, async (call) => {
+    const T = Math.floor(end);
+    // The page sends whole seconds: exactly 7 days is allowed, a second more isn't.
+    assert.equal((await call(`/api/report.csv?kind=samples&from=${T - 7 * 86400}&to=${T}`)).status, 404, 'allowed by length (raw starts later: no data)');
+    assert.equal((await call(`/api/report.csv?kind=samples&from=${T - 7 * 86400 - 1}&to=${T}`)).status, 400);
+    assert.equal((await call(`/api/report.csv?kind=events&from=${T + 3600}&to=${T + 7200}`)).status, 404, 'a range in the future has no data');
+  });
+  // Restoring: 503, like writes.
+  const restoring = createReports({ store, notes, state: { restoring: true }, now: () => end });
+  await assert.rejects(restoring.csv(null, new URLSearchParams({ kind: 'events' })), (e) => e.status === 503);
+  // "Internet target 1" is the same host in incidents and samples (numbered from the configured list).
+  const numbered = createReports({ store, notes, internet: ['10.9.9.9', CUSTOM], now: () => end });
+  const sink = () => { const s = new (require('stream').PassThrough)(); s.writeHead = () => {}; let text = ''; s.on('data', (c) => { text += c; }); s.text = () => text; return s; };
+  const a = sink();
+  await numbered.csv(a, new URLSearchParams({ kind: 'samples', from: String(T0), to: String(end) }));
+  assert.ok(a.text().includes('Internet target 2') && !a.text().includes('Internet target 1,'), `${CUSTOM} is target 2 by the configured order`);
+  // Contiguous raw days: an old day kept only for a clip doesn't make coverage reach back to it.
+  fs.mkdirSync(path.join(dir, 'raw', '2026-01-01'), { recursive: true });
+  assert.equal(numbered.coverage().raw, store.dayOf(T0));
+});
+
+test('a reader that stops reading is cut off, freeing the report slot', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, notes, end } = await world();
+  const reports = createReports({ store, notes, now: () => end });
+  const stuck = new (require('stream').Writable)({ highWaterMark: 16, write() { /* never calls back */ } });
+  stuck.writeHead = () => {};
+  const first = reports.csv(stuck, new URLSearchParams({ kind: 'samples', from: String(T0), to: String(end) }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(reports.csv(stuck, new URLSearchParams({ kind: 'events' })), (e) => e.status === 429);
+  t.mock.timers.tick(60000);
+  await first;
+  assert.ok(stuck.destroyed);
+  const ok = new (require('stream').PassThrough)();
+  ok.writeHead = () => {};
+  ok.resume();
+  await reports.csv(ok, new URLSearchParams({ kind: 'events', from: String(T0), to: String(end) }));
+});
+
+test('a day of raw samples streams without holding up the event loop', async () => {
+  const { monitorEventLoopDelay } = require('perf_hooks');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-load-'));
+  made.push(dir);
+  const store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
+  stores.push(store);
+  const D0 = 1_800_000_000 - (1_800_000_000 % 86400);
+  const labels = ['lan-gateway', 'isp-first-hop', '1.1.1.1', '8.8.8.8', '9.9.9.9'];
+  for (let k = 0; k < 86400; k += 1) {
+    for (const target of labels) {
+      store.appendRaw({ type: 'sent', session: 's', target, seq: k, sendWall: D0 + k, ok: true });
+      store.appendRaw({ type: 'final', session: 's', target, seq: k, sendWall: D0 + k, outcome: 'on_time', rttMs: 12.3, replyWall: D0 + k + 0.0123 });
+    }
+    if (k % 3600 === 0) await store.flush();
+  }
+  await store.flush();
+  const reports = createReports({ store, notes: createNotes({ file: path.join(dir, 'n.json') }), now: () => D0 + 86400 });
+  let rows = 0;
+  const res = new (require('stream').Writable)({ highWaterMark: 65536, write(chunk, enc, cb) { rows += chunk.toString().split('\r\n').length - 1; setImmediate(cb); } });
+  res.writeHead = () => {};
+  const h = monitorEventLoopDelay({ resolution: 5 });
+  h.enable();
+  await reports.csv(res, new URLSearchParams({ kind: 'samples', from: String(D0), to: String(D0 + 86400) }));
+  await new Promise((resolve) => res.end(resolve));
+  h.disable();
+  assert.equal(rows, 1 + 86400 * labels.length);
+  assert.ok(h.max / 1e6 < 60, `the event loop was held up ${Math.round(h.max / 1e6)} ms`);
 });

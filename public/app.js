@@ -412,7 +412,7 @@
   // Each download is a plain link (the browser streams the file to disk); its query is the range and the opt-ins.
   const REPORTS = [
     { kind: 'incidents', label: 'Incidents' },
-    { kind: 'summary', label: 'Per-minute summary', hint: 'hourly for ranges older than 90 days' },
+    { kind: 'summary', label: 'Per-minute summary' },
     { kind: 'events', label: 'Events' },
     { kind: 'notes', label: 'Notes', needsNotes: true },
     { kind: 'samples', label: 'Every ping', maxDays: 7 },
@@ -427,7 +427,8 @@
   }
   function reportRange() {
     const choice = $('report-range').value;
-    const to = Date.now() / 1000;
+    // Whole seconds, so "7 days" is exactly 7 days, as the server counts it.
+    const to = Math.floor(Date.now() / 1000);
     if (choice !== 'custom') return { from: to - Number(choice) * 86400, to };
     const from = householdEpoch(`${$('report-from').value}T00:00`);
     const through = householdEpoch(`${$('report-to').value}T00:00`);
@@ -451,20 +452,18 @@
     const days = (to - from) / 86400;
     // Raw samples are kept for 30 days: the household day the range starts on must be one of them.
     const rawShort = valid && (!coverage.raw || dateInputValue(from) < coverage.raw);
-    if (valid && days > 7.01) reasons.push('Every ping: at most 7 days.');
+    if (valid && days > 7) reasons.push('Every ping: at most 7 days.');
     else if (rawShort) reasons.push(coverage.raw ? `Every ping: kept from ${coverage.raw} on.` : 'Every ping: none kept yet.');
+    if (valid && coverage.minutes && dateInputValue(from) < coverage.minutes) reasons.push(`Summary: hourly, since minute rows start ${coverage.minutes} (they're kept 90 days).`);
     if (!withNotes) reasons.push('Notes: tick "Include notes" first.');
     say('report-msg', reasons.join(' '), !valid);
     $('downloads').replaceChildren(...REPORTS.map((r) => {
-      const blocked = !valid || (r.needsNotes && !withNotes) || (r.maxDays && (days > r.maxDays + 0.01 || rawShort));
-      const q = new URLSearchParams({ kind: r.kind, from: String(Math.floor(from)), to: String(Math.ceil(to)) });
+      const blocked = !valid || (r.needsNotes && !withNotes) || (r.maxDays && (days > r.maxDays || rawShort));
+      const q = new URLSearchParams({ kind: r.kind, from: String(Math.floor(from)), to: String(Math.floor(to)) });
       if ($('report-ip').checked) q.set('ip', '1');
       if (withNotes) q.set('notes', '1');
-      const a = el('a', { class: 'download', href: blocked ? '#' : `api/report.csv?${q}`, download: '' }, `${r.label} (CSV)`);
-      if (blocked) {
-        a.setAttribute('aria-disabled', 'true');
-        a.tabIndex = -1;
-      } else if (r.hint) a.title = r.hint;
+      const a = blocked ? el('a', { class: 'download', 'aria-disabled': 'true' }, `${r.label} (CSV)`)
+        : el('a', { class: 'download', href: `api/report.csv?${q}`, download: '' }, `${r.label} (CSV)`);
       return a;
     }));
   }
