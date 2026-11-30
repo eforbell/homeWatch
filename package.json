@@ -6,12 +6,15 @@
   "license": "MIT",
   "main": "server.js",
   "engines": {
-    "node": ">=20.12"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
     "test": "node --test",
     "check": "node --check server.js && for f in lib/*.js bin/replay.js; do node --check $f || exit 1; done && python3 -I -m py_compile bin/icmp-sender.py"
+  },
+  "dependencies": {
+    "sovereign-auth": "github:eforbell/sovereignAuth#0f8bbe9cdab2adab46de0c6eaab33d06dad35c0f"
   }
 }

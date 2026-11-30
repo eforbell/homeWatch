@@ -51,7 +51,12 @@
 
   async function getJson(url) {
     const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
-    if (!res.ok) throw new Error(`${url}: ${res.status}`);
+    if (!res.ok) {
+      const error = new Error(`${url}: ${res.status}`);
+      try { error.body = await res.json(); } catch { /* not JSON */ }
+      error.status = res.status;
+      throw error;
+    }
     return res.json();
   }
 
@@ -288,8 +293,17 @@
   async function refreshStatus() {
     try { renderStatus(await getJson('api/status')); } catch (error) {
       $('answer').className = 'answer tone-unknown';
-      $('headline').textContent = "Can't reach Home Watch";
-      $('sentence').textContent = 'The page lost contact with Home Watch. It will keep trying.';
+      // The sign-in gate's own refusals say what they are; anything else is lost contact.
+      if (error.status === 403 && error.body?.error) {
+        $('headline').textContent = 'No access';
+        $('sentence').textContent = `${error.body.error} Ask whoever runs Home Base to give you access to Home Watch.`;
+      } else if (error.status === 503 && error.body?.error) {
+        $('headline').textContent = "Can't check who you are";
+        $('sentence').textContent = `${error.body.error} It will keep trying.`;
+      } else {
+        $('headline').textContent = "Can't reach Home Watch";
+        $('sentence').textContent = 'The page lost contact with Home Watch. It will keep trying.';
+      }
     }
   }
   async function refreshSlow() {
