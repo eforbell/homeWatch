@@ -177,7 +177,8 @@ Running a check is a **reader** action: kids are its main users. Two routes:
 
 ## Tier 2: background probes
 
-A probe runs on a household computer **while its user is logged in**, measuring the connection to the house
+A probe runs on a household computer **while its user is logged in** (or from boot, on a dedicated Linux device
+installed with `--always-on`), measuring the connection to the house
 whether or not anyone is complaining. It's what turns "it was laggy last night" into a chart.
 
 ### What a probe measures
@@ -446,7 +447,8 @@ A **Rooms** section below the internet section, visible to everyone:
   - **Spiky**: a device has spikes or jitter over the defaults, while the house internet is clean.
   - **Internet**: the house internet is impaired; the room's connections are clean.
   - **Spiky + internet**: both.
-  - **Quiet**: no probe reporting in the last 5 minutes (devices asleep or away).
+  - **Quiet**: none of the room's probes has reported in the last 5 minutes (devices off, asleep or away).
+
 - **Tap a room** for the detail: each device's 24 h strip of round trips and spikes, drawn on the same time axis
   as the house internet strip, with access-point changes marked ("moved to Hallway mesh at 9:14 pm").
 - **Check my connection** is a button at the top of the section, so it's one tap from the household banner.
@@ -462,9 +464,10 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   incident's span can bridge clean gaps. So erebor sends its classifier's **finalized intervals**, to the
   millisecond:
   - the internet quorum's **impaired** intervals;
-  - its **known** intervals: time it was measuring with a known quorum **and its own LAN gateway answering**.
-    Erebor reaches the router through a powerline link, so when its gateway goes quiet, the stall is on erebor's
-    side of the router and says nothing about the internet. Those seconds don't count as known for matching;
+  - its **eligible** intervals: time it was measuring with a known quorum **and its own LAN gateway known and
+    unimpaired** (answering, and not late). Erebor reaches the router through a powerline link, so when its
+    gateway is silent or slow, the stall may be on erebor's side of the router and says nothing about the
+    internet. Only eligible time counts, for coverage and for overlap alike;
   - its **finalized-through watermark**: everything before it is final (phase 1's 120 s horizon has passed).
     Numenor advances its copy of the watermark only through **contiguous** batches: a missing sequence number
     holds it back until the batch, or an **expired** record covering it, arrives. As a backstop, a sequence
@@ -478,10 +481,11 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   intervals with erebor's, after correcting erebor's clock by the offset of the epoch those intervals came from.
   The rules apply in this order:
   1. **Pending:** erebor's contiguous watermark hasn't passed the incident's end yet.
-  2. **Unknown:** erebor's known intervals cover under 90% of numenor's impaired time; or any of it is
+  2. **Unknown:** erebor's eligible intervals cover under 90% of numenor's impaired time; or any of it is
      uncalibrated; or the offset's uncertainty is over 1 s. **Coverage comes first**: without it, no overlap
      claim is made either way.
-  3. **Seen by both:** erebor's impaired intervals overlap at least half of numenor's impaired time.
+  3. **Seen by both:** erebor's impaired intervals, **intersected with its eligible intervals**, overlap at least
+     half of numenor's impaired time. Impairment erebor saw while its own gateway was in trouble never counts.
   4. **This server only:** they overlap less than 10% of it.
   5. **Partly seen:** anything between.
 
@@ -489,7 +493,7 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   acceptance window, after which no evidence for it can arrive), a pending match becomes **Unknown**.
 
   This mirrors phase 1's first-hop rule: no finding without coverage.
-- **The finding is stored** with its evidence (overlap seconds, erebor's known seconds, the clock offset and its
+- **The finding is stored** with its evidence (overlap seconds, erebor's eligible seconds, the clock offset and its
   uncertainty) in the incident journal, once it's no longer pending. The page, CSV and PDF all read that record,
   so they always agree.
 - **The page** shows "Seen by both monitors", "This server only", "Partly seen" or "Second monitor: unknown" on
@@ -499,7 +503,7 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   check. The method page explains the second monitor in one sentence, without host names, and says what agreement
   does and doesn't show: it rules out one server's own hardware, not equipment both servers share, such as the
   router.
-- **The CSV** incident rows gain `second_monitor`, `second_monitor_overlap_s` and `second_monitor_known_s`.
+- **The CSV** incident rows gain `second_monitor`, `second_monitor_overlap_s` and `second_monitor_eligible_s`.
 
 **Erebor's path is different from numenor's**, which is what makes it a good second vantage. It's wired to a
 switch that reaches the router over **ethernet-over-power**, not numenor's switch. So:
@@ -719,3 +723,8 @@ resolved. What changed:
 
 **Codex round 4** approved, with one nit: an expired record now covers only sequence numbers Home Watch doesn't
 already have, so a committed batch whose acknowledgement was lost keeps its measurements.
+
+**Codex round 5** reviewed the operator's answers and asked for one change: erebor's gateway rule filtered
+coverage but not overlap, so powerline trouble could still count towards "seen by both." Matching now uses one
+**eligible** set (erebor's quorum known and its gateway known and unimpaired) for both coverage and overlap. Nits:
+the probe intro mentions `--always-on`, and Quiet is defined per room.
