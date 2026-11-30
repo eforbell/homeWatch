@@ -183,7 +183,7 @@ def main(argv=None):
     parser.add_argument("--target", action="append", type=parse_target, required=True, metavar="LABEL=IPV4")
     parser.add_argument("--interval", type=float, default=1.0, help="seconds between sends per target")
     parser.add_argument("--stagger", type=float, default=0.2, help="seconds between targets' send times")
-    parser.add_argument("--horizon", type=float, default=90.0, help="seconds a send waits for its reply")
+    parser.add_argument("--horizon", type=float, default=120.0, help="seconds a send waits for its reply")
     args = parser.parse_args(argv)
     if not (0.2 <= args.interval <= 60 and 0 <= args.stagger < args.interval and 1 <= args.horizon <= 600):
         parser.error("interval must be 0.2-60 s, stagger under the interval, horizon 1-600 s")

@@ -130,7 +130,7 @@ test('a slow period: the internet targets\' median over 500 ms for 2 minutes', (
   assert.equal(result.incidents[0].open, false);
 });
 
-test('an incident\'s life: closed after 30 s of known clean time, finalized after the horizon, clip due 10 min later', () => {
+test('an incident\'s life: closed after 30 s of known clean time, finalized after the horizon, clip due 10 min after that', () => {
   const records = ledger({ to: 400, outcome: (t, k) => (t !== 'lan-gateway' && between(k, 100, 110) ? 'lost' : 'ok') });
   const at = (now) => internetIncidents(run(records.filter((r) => r.sendWall < T0 + now), now))[0];
   const live = at(120);
@@ -139,10 +139,11 @@ test('an incident\'s life: closed after 30 s of known clean time, finalized afte
   assert.equal(closed.open, false);
   assert.ok(Math.abs(closed.closedAt - (closed.end + 30)) < 0.01);
   assert.equal(closed.finalized, false, 'the horizon has not passed for its last packet');
-  const final = at(205);
+  const H = DEFAULT_SETTINGS.horizonS;
+  const final = at(115 + H);
   assert.equal(final.finalized, true);
-  assert.ok(Math.abs(final.finalizeAt - (final.end + 90)) < 0.01);
-  assert.ok(Math.abs(final.clipDueAt - (final.end + 600 + 90)) < 0.01);
+  assert.ok(Math.abs(final.finalizeAt - (final.end + H)) < 0.01);
+  assert.ok(Math.abs(final.clipDueAt - (final.end + 600 + H)) < 0.01);
   assert.deepEqual(final.settings, DEFAULT_SETTINGS, 'each incident keeps the thresholds it was judged with');
 });
 
