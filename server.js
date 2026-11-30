@@ -6,9 +6,13 @@
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const os = require('os');
+const path = require('path');
 const { execFileSync } = require('child_process');
 
+const { createCollector } = require('./lib/collector');
 const { createPingProbe } = require('./lib/ping-probe');
+const { createStore } = require('./lib/store');
 
 const DEFAULT_PORT = 3014;
 const DEFAULT_INTERNET_TARGETS = '1.1.1.1,8.8.8.8,9.9.9.9';
@@ -179,10 +183,25 @@ async function listen(server, target, onListening) {
   }
 }
 
+// HOME_WATCH_DATA: where raw/ and live/ live (default: the checkout, as Home Base lays it out).
+// HOUSEHOLD_TIMEZONE: the household's calendar days. HOME_WATCH_NODE: this server's name in records.
+function storeConfig(env = process.env) {
+  return {
+    dir: path.resolve(env.HOME_WATCH_DATA || __dirname),
+    timezone: env.HOUSEHOLD_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    node: env.HOME_WATCH_NODE || os.hostname(),
+  };
+}
+
 async function main() {
   loadEnvFile();
   const targets = probeTargets();
   const probe = createPingProbe({ targets, python: process.env.PYTHON || 'python3' });
+  const { dir, timezone, node } = storeConfig();
+  const store = createStore({ dir, timezone, node });
+  const internet = targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
+  const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
+  const collector = createCollector({ store, probe, config: { node, targets: { gateway, internet } } });
   probe.on('record', (rec) => {
     if (rec.type === 'sender' || rec.type === 'unmeasured') console.log(`[home-watch] ${JSON.stringify(rec)}`);
     else if (process.env.HOME_WATCH_LOG_RECORDS === '1') console.log(JSON.stringify(rec));
@@ -194,6 +213,8 @@ async function main() {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
     console.log(`[home-watch] listening on ${where}; probing ${targets.map((t) => t.label).join(', ')}`);
   });
+  // Recovery (journal, restart gap, rebuild from raw) runs before the probe produces its first record.
+  await collector.start();
   probe.start();
 
   // Waits for the sender to exit (SIGKILL after its grace period) before the process does, so a stuck
@@ -203,7 +224,10 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     setTimeout(() => process.exit(1), 10000).unref();
+    // The probe first: stopping it emits the final records for whatever was outstanding, which the collector
+    // still stores.
     await Promise.all([probe.stop(), new Promise((resolve) => server.close(resolve))]);
+    await collector.stop();
     releaseLock();
     process.exit(0);
   };
@@ -218,4 +242,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { acquireLock, createServer, listen, listenTarget, parseDefaultGateway, probeTargets };
+module.exports = { acquireLock, createServer, listen, listenTarget, parseDefaultGateway, probeTargets, storeConfig };
