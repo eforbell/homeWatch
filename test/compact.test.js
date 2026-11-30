@@ -9,8 +9,8 @@ const path = require('path');
 const zlib = require('zlib');
 
 const { createCollector } = require('../lib/collector');
-const { createCompactor } = require('../lib/compact');
-const { createStore } = require('../lib/store');
+const { createCompactor, gzipInPlace } = require('../lib/compact');
+const { createStore, readLines } = require('../lib/store');
 
 const DAY0 = Date.UTC(2027, 0, 15) / 1000; // 2027-01-15 00:00 UTC
 const INTERNET = ['1.1.1.1', '8.8.8.8', '9.9.9.9'];
@@ -188,5 +188,35 @@ test('a corrupt file stops only its own day: the others close, and it is retried
   } finally {
     console.warn = warn;
   }
+  await store.close();
+});
+
+test('a crash between writing a fold\'s .gz and removing its plain file never doubles a line', () => {
+  const dir = tmp();
+  const plain = path.join(dir, 'x.csv');
+  fs.writeFileSync(`${plain}.gz`, zlib.gzipSync('a\nb\n'));
+  fs.writeFileSync(plain, 'c\nd\n');
+  // The fold wrote its .gz, then the process died before the unlink.
+  fs.writeFileSync(`${plain}.gz`, zlib.gzipSync('a\nb\nc\nd\n'));
+  assert.deepEqual(readLines(plain), ['a', 'b', 'c', 'd'], 'readers skip a plain file the .gz already ends with');
+  assert.equal(gzipInPlace(plain), true);
+  assert.equal(fs.existsSync(plain), false);
+  assert.deepEqual(readLines(plain), ['a', 'b', 'c', 'd'], 'the retry only removes the plain file');
+  // An ordinary fold still appends.
+  fs.writeFileSync(plain, 'e\n');
+  gzipInPlace(plain);
+  assert.deepEqual(readLines(plain), ['a', 'b', 'c', 'd', 'e']);
+});
+
+test('temp files a crashed writer left behind are removed, and never counted as days', async () => {
+  const dir = tmp();
+  const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  const stray = path.join(store.paths.liveDir, 'minutes', '2027-01-10.ndjson.gz.tmp-99999');
+  fs.mkdirSync(path.dirname(stray), { recursive: true });
+  fs.writeFileSync(stray, 'x');
+  const compactor = createCompactor({ store, now: () => DAY0 });
+  assert.deepEqual(compactor.dueDays(DAY0), []);
+  await compactor.closeDueDays();
+  assert.equal(fs.existsSync(stray), false);
   await store.close();
 });

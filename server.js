@@ -240,8 +240,14 @@ async function main() {
   // Upkeep: due days closed every 10 minutes, due clip jobs every minute, a snapshot every hour and after any
   // day close. A failure is logged and retried next time.
   const upkeep = [];
+  const running = new Set(); // upkeep passes in flight: shutdown waits for them before closing the store
   const every = (ms, what, fn) => {
-    const run = () => Promise.resolve().then(fn).catch((error) => console.warn(`[home-watch] ${what} failed: ${error.message}`));
+    const run = () => {
+      const pass = Promise.resolve().then(fn).catch((error) => console.warn(`[home-watch] ${what} failed: ${error.message}`));
+      running.add(pass);
+      pass.finally(() => running.delete(pass));
+      return pass;
+    };
     upkeep.push(setInterval(run, ms));
     return run;
   };
@@ -264,6 +270,7 @@ async function main() {
     // The probe first: stopping it emits the final records for whatever was outstanding, which the collector
     // still stores.
     await Promise.all([probe.stop(), new Promise((resolve) => server.close(resolve))]);
+    await Promise.allSettled([...running]);
     await collector.stop();
     releaseLock();
     process.exit(0);

@@ -141,6 +141,7 @@ test('restoring an older backup: the snapshot becomes live/, everything after it
   const watermark = clock.now;
   const archive = homeBaseBackup(dir);
   store.appendJournal({ event: 'note-like', id: 'after-watermark' });
+  store.appendRaw({ type: 'clock_jump', wall: T0 + 450, deltaS: 5, reason: 'during_run' });
   advance(T0 + 1000, outage(T0 + 500, T0 + 520));
   await publisher.publish();
   await collector.stop();
@@ -167,6 +168,11 @@ test('restoring an older backup: the snapshot becomes live/, everything after it
   assert.ok(finals.find((e) => e.rebuilt).incident.start >= watermark);
   assert.equal(journal.filter((e) => e.event === 'clip_job').length, 2);
   assert.equal(after.lastRestore().state, 'done');
+  await store.flush();
+  assert.ok(store.readEvents().some((e) => e.type === 'clock_jump' && e.wall === T0 + 450), 'events after the watermark are put back');
+  const ts = store.readMinutes(store.dayOf(T0)).map((m) => m.t);
+  for (let i = 1; i < ts.length; i += 1) assert.equal(ts[i] - ts[i - 1], 60, `no gap in the minutes at ${ts[i - 1] - T0}`);
+  assert.ok(ts[ts.length - 1] > watermark, 'minutes continue past the watermark');
   assert.equal(after.detect().state, 'ok', 'detected once');
 
   // The collector then starts normally on top of it, without reporting either incident again.
@@ -189,4 +195,59 @@ test('a crash in the middle of a restore redoes it on the next start', async () 
   fs.writeFileSync(path.join(store.paths.liveDir, 'restore.json'), JSON.stringify({ state: 'rebuilding', snapshot: snap.id }));
   const detected = publisher.detect();
   assert.deepEqual([detected.state, detected.resumed], ['restored', true]);
+});
+
+test('publishing refuses to build on a history/ replaced under the running app', async () => {
+  const dir = tmp();
+  const { clock, store, collector, advance } = await running(dir, T0);
+  advance(T0 + 60);
+  const publisher = createPublisher({ store, config: CONFIG, now: () => clock.now });
+  await publisher.publish();
+  homeBaseRestore(dir, homeBaseBackup(dir));
+  await assert.rejects(publisher.publish(), /history\/ changed while Home Watch was running/);
+  assert.equal(publisher.detect().state, 'restored', 'the next start still sees it');
+  await collector.stop();
+});
+
+test('a chmod of history/ (a Home Base repair) is not a restore, where the filesystem records birth times', async (t) => {
+  const dir = tmp();
+  const { clock, store, collector, advance } = await running(dir, T0);
+  advance(T0 + 60);
+  const publisher = createPublisher({ store, config: CONFIG, now: () => clock.now });
+  await publisher.publish();
+  const [snap] = publisher.snapshots();
+  if (!publisher.fingerprint(snap.dir).birthNs) { t.skip('no birth times on this filesystem'); await collector.stop(); return; }
+  fs.chmodSync(snap.dir, 0o750);
+  assert.equal(publisher.detect().state, 'ok');
+  await collector.stop();
+});
+
+test('the rebuild follows an outage across chunks until it ends: one incident, not dropped', async () => {
+  const dir = tmp();
+  let store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
+  const W = T0;
+  const publisher = createPublisher({ store, config: CONFIG, now: () => W, rebuildChunkS: 1800 });
+  await publisher.publish();
+  const archive = homeBaseBackup(dir);
+  // 2.5 hours of raw after the watermark, with a 70-minute outage starting 10 minutes in.
+  for (let t = W; t < W + 9000; t += 1) {
+    ['lan-gateway', ...INTERNET].forEach((target, ti) => {
+      const sendWall = t + ti * 0.05;
+      const seq = t - W + 1;
+      const down = INTERNET.includes(target) && t >= W + 600 && t < W + 4800;
+      store.appendRaw({ type: 'sent', session: 's1', target, seq, sendWall, ok: true });
+      store.appendRaw(down ? { type: 'final', session: 's1', target, seq, sendWall, outcome: 'lost' }
+        : { type: 'final', session: 's1', target, seq, sendWall, outcome: 'on_time', rttMs: 20, replyWall: sendWall + 0.02 });
+    });
+  }
+  await store.close();
+  homeBaseRestore(dir, archive);
+  store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
+  const after = createPublisher({ store, config: CONFIG, now: () => W + 9000, rebuildChunkS: 1800 });
+  const detected = after.detect();
+  const rebuilt = await after.restore(detected.snapshot, DEFAULT_SETTINGS);
+  assert.equal(rebuilt.incidents, 1);
+  const fin = store.readJournal().find((e) => e.event === 'finalized');
+  assert.ok(fin.incident.spanS > 4000 && fin.incident.spanS < 4300, `span ${fin.incident.spanS}`);
+  await store.close();
 });
