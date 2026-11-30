@@ -1,7 +1,7 @@
 # Plan: Home Watch phase 2 — is it the Wi-Fi or the internet?
 
-Status: draft for the operator's review. Revised through Codex round 4, which approved (see the end). Nothing here is built
-yet.
+Status: approved by Codex (round 4); the operator's answers are folded in (see "Answered questions"). Nothing here
+is built yet.
 
 
 
@@ -199,6 +199,14 @@ outstanding per target per interval and a 2 s timeout. Each scheduled send ends 
 
 A sleeping device or a stopped probe is **not measuring**, never loss.
 
+**Coming and going is normal.** The kids' Windows PCs are switched off when not in use, so probes must expect
+patchy coverage:
+
+- A device that was off reports nothing for that time and sends no backlog; its rooms read **Quiet**, not bad.
+- Each boot starts a new clock epoch; its first report's exchange calibrates it.
+- Nothing alerts on a device's absence. Settings shows "last heard from" so a parent can tell off from broken.
+- A room's history marks the spans it was covered, so a quiet evening isn't read as a smooth one.
+
 Each minute the probe's results become a **minute summary per target**, mergeable into hours the way phase 1's are:
 
 - counts: scheduled, answered, timed out, missed;
@@ -250,7 +258,7 @@ it's away, or it would hide exactly the outage it's there to record.
 | Wi-Fi link from | `system_profiler SPAirPortDataType`; `ipconfig getsummary` | `netsh wlan show interfaces` | `iw dev <if> link` |
 | Reports with | `curl` | `Invoke-RestMethod` | `curl` |
 | Visible as | "Home Watch probe" in System Settings → Login Items | "Home Watch probe" in Task Scheduler | `systemctl --user status home-watch-probe` |
-| Runs | while the user is logged in | while the user is logged in | while the user is logged in (no lingering) |
+| Runs | while the user is logged in | while the user is logged in | while the user is logged in, or from boot with `--always-on` |
 
 **The Wi-Fi details are getting harder to read.** Recent macOS and Windows 11 releases gate Wi-Fi details behind
 **location permission**:
@@ -280,8 +288,12 @@ any probe code is written.
   **visible** in Task Scheduler; only the PowerShell window is hidden, by `-WindowStyle Hidden` on the task's own
   action, not by a wrapper.
 
-- **Linux:** a systemd user service, `Restart=on-failure`. It runs while the user's session manager runs; no
-  lingering is enabled.
+- **Linux:** a systemd user service, `Restart=on-failure`. It runs while the user's session manager runs. For a
+  **dedicated, always-on probe** (a small Wi-Fi machine left on one floor), the installer's `--always-on` option
+  enables lingering for that user, so the probe runs from boot with nobody logged in.
+- **Wired devices.** A probe reports its link type. A wired machine (such as a workstation on the powerline
+  switch) has no Wi-Fi readings, and its card says "wired". It measures that wired path to the house, which is
+  useful in its own right.
 
 ### Not looking like malware
 
@@ -450,7 +462,9 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   incident's span can bridge clean gaps. So erebor sends its classifier's **finalized intervals**, to the
   millisecond:
   - the internet quorum's **impaired** intervals;
-  - its **known** intervals (time it was measuring with a known quorum);
+  - its **known** intervals: time it was measuring with a known quorum **and its own LAN gateway answering**.
+    Erebor reaches the router through a powerline link, so when its gateway goes quiet, the stall is on erebor's
+    side of the router and says nothing about the internet. Those seconds don't count as known for matching;
   - its **finalized-through watermark**: everything before it is final (phase 1's 120 s horizon has passed).
     Numenor advances its copy of the watermark only through **contiguous** batches: a missing sequence number
     holds it back until the batch, or an **expired** record covering it, arrives. As a backstop, a sequence
@@ -487,8 +501,15 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   router.
 - **The CSV** incident rows gain `second_monitor`, `second_monitor_overlap_s` and `second_monitor_known_s`.
 
-What makes erebor a good second vantage depends on where it's plugged in. Ideally it's wired to a **different**
-switch or router port than numenor. See the open questions.
+**Erebor's path is different from numenor's**, which is what makes it a good second vantage. It's wired to a
+switch that reaches the router over **ethernet-over-power**, not numenor's switch. So:
+
+- Agreement rules out numenor's own card, cable **and switch**, though not the router or anything past it that
+  both share.
+- The powerline link has troubles of its own. Erebor's LAN-gateway probe sees them, and they become erebor's own
+  "home network" incidents. The rule above keeps them out of the matching.
+- **The powerline link gets measured for free.** Erebor's LAN-gateway history is a record of that link's quality.
+  When the operator tries a MoCA link instead, a note at the switch-over gives a before-and-after comparison.
 
 ## Storage
 
@@ -579,8 +600,9 @@ Kept to a few files each. Each PR gets a review before merge.
 | 6 | homeWatch | `api/probe/enroll` and `api/probe/report`, the third route class, the receive log, the clock exchange, probe minutes and hours, the late day close, the snapshot and replay. Tested with a fake probe. |
 | 7 | homeWatch | The second monitor: interval and watermark export from the classifier, erebor's reporting, matching, the journal record, the page labels, the CSV columns and the PDF column and headline. |
 | 8 | homeWatch | The Rooms section: `api/rooms`, room status, the room detail strips. |
-| 9 | homeWatch | The macOS and Linux probes and installers in `probes/`. |
-| 10 | homeWatch | The Windows probe and installer. |
+| 9 | homeWatch | The macOS and Linux probes and installers in `probes/`, including Linux's `--always-on`, for the always-on floor devices. |
+| 10 | homeWatch | The Windows probe and installer, for the kids' PCs. |
+
 
 Check my connection (5) needs only 3 and 4. The second monitor (7) needs only 4 and 6, so it can move ahead of 5 if
 the operator wants the Spectrum evidence sooner.
@@ -630,22 +652,20 @@ the operator wants the Spectrum evidence sooner.
   run them for a week. No security warnings beyond the expected prompts, nothing slow, and the kids can find it
   listed as "Home Watch probe".
 
-## Open questions for the operator
+## Answered questions
 
-1. **Erebor's network position.** Is erebor at home, wired, and on a different switch or router port than
-   numenor? A different port gives the better second vantage. If it shares numenor's switch, it still rules out
-   numenor's own card and cable, but not the switch.
-2. **Which devices first?** How many Macs, Windows PCs and Linux machines would carry probes? This decides whether
-   PR 9 or PR 10 comes first.
-3. **Tagged devices.** The plan accepts probe reports on the device token alone, so a tagged device (erebor, a
-   shared PC) can report. The alternative is to also require a member's identity, which would shut out tagged
-   devices. Token alone is recommended.
-4. **The Home Base WebSocket change** (PR 3). OK to make it?
-5. **What moves to phase 3.** Phase 1 listed a Home Base app-health panel, the home server's own health and
-   `tailscaled` status under phase 2. This plan moves them to phase 3, except the direct-or-relayed check that
-   Check my connection needs. OK?
-6. **Device names on the shared page.** Everyone in the household sees room cards and device names like "Sam's
-   PC". OK, or should kids see only rooms?
+1. **Erebor's network position:** wired, on a switch that reaches the router over ethernet-over-power. A MoCA
+   link may replace it after testing. See "Erebor's path is different."
+2. **Which devices first:** an always-on Wi-Fi device on the main floor and another on the second floor. The
+   kids' Windows PCs are optional, and they're often switched off, so probes must tolerate patchy coverage (see
+   "Coming and going is normal"). The operator's workstation is wired, on the same powerline switch as erebor.
+   The always-on floor devices come first; PR 9 builds their platform's probe.
+3. **Tagged devices:** a device token alone is enough; no family login is required.
+4. **The Home Base WebSocket change:** OK. It's needed for **any** app behind Home Base's nginx to use
+   WebSockets at all, since nginx doesn't pass upgrades unless told to. No current suite app uses them, so it's
+   an opt-in flag per app.
+5. **Phase 3:** the app-health panel, the home server's own health and `tailscaled` status move there.
+6. **Device names:** fine on the shared page.
 
 ## Later (not in this plan)
 
