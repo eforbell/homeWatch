@@ -167,3 +167,20 @@ test('silence counts measured time only: a sender gap doesn\'t make a target loo
   assert.equal(liveSilence(timeline, T0 + 300), null, 'not measured now');
   assert.ok(Math.abs(liveSilence(timeline, T0 + 99.5) - 0.5) < 1e-9, 'within a stretch: since the last reply');
 });
+
+test('an incident kept open by repeated stalls after a Down is never shown as Working', () => {
+  // 100 s of total loss, then a 20 s stall every 35 s for 400 s: the stalls keep merging into the open incident.
+  const outcome = (t, k) => {
+    if (!INTERNET.includes(t)) return 'ok';
+    if (k >= 100 && k < 200) return 'lost';
+    if (k >= 200 && k < 600 && (k - 200) % 35 < 20) return 'lost';
+    return 'ok';
+  };
+  const seen = walk(world({ to: 900, outcome }), 60, 600);
+  assert.ok(seen.some((s) => s.status === 'down'));
+  // The outage ends at 220 and the next stall begins at 235: the healthy seconds between are honestly "working".
+  // From the first stall on, a run holds "unreliable" through the healthy gaps between stalls.
+  const stalling = seen.filter((s) => s.t >= 240 && s.t <= 590 && s.status === 'working');
+  assert.deepEqual(stalling.map((s) => s.t), [], 'never "working" while it keeps stalling');
+  assert.ok(seen.filter((s) => s.t >= 240 && s.t <= 590).every((s) => s.status === 'unreliable'));
+});
