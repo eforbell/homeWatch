@@ -185,8 +185,12 @@ test('first hop findings need coverage, an unchanged hop, and a clean baseline',
   const finding = (hop, extra = []) => internetIncidents(run([...hopScenario(hop), ...extra], 900))[0].firstHop;
   assert.equal(finding((k) => (between(k, 700, 720) && k % 3 ? null : 'lost')).reason, 'coverage');
   assert.equal(finding((k) => (k < 400 ? null : between(k, 700, 720) ? 'lost' : 'ok')).reason, 'baseline_coverage');
-  assert.equal(finding((k) => (between(k, 700, 720) ? 'lost' : 'ok'), [{ type: 'first_hop', wall: T0 + 500, address: 'x', route: 'r' }]).reason, 'first_hop_changed');
+  const hop = (wall, address) => ({ type: 'first_hop', wall: T0 + wall, address, route: 'r' });
+  assert.equal(finding((k) => (between(k, 700, 720) ? 'lost' : 'ok'), [hop(10, 'a'), hop(500, 'b')]).reason, 'first_hop_changed');
+  assert.equal(finding((k) => (between(k, 700, 720) ? 'lost' : 'ok'), [hop(10, 'a'), hop(500, 'a')]).finding, 'also_silent', 'rediscovering the same hop is no change');
   assert.equal(finding((k) => (between(k, 700, 720) || k % 20 === 0 ? 'lost' : 'ok')).reason, 'baseline_flaky');
+  assert.equal(finding((k) => (between(k, 700, 720) ? 5000 : k % 20 === 0 ? 'lost' : 'ok')).reason, 'baseline_flaky', 'a flaky baseline blocks "also delayed" too');
+  assert.equal(finding((k) => (k % 20 === 0 ? 'lost' : 'ok')).reason, 'baseline_flaky', '...and "answering"');
 });
 
 test('DNS: two failing rounds open, two good rounds close; router-only failures are Router DNS', () => {
@@ -266,4 +270,98 @@ test('a long incident cut by the moving window after it is finalized is never re
   assert.equal(opens.length, 1, seen.join(' '));
   assert.ok(seen.some((e) => e.startsWith('finalized:')));
   assert.ok(classifier.window() > T0 + 800, 'the window has moved past the incident\'s start');
+});
+
+test('an incident never closes on provisional time and reopens: clean time counts only up to now minus the late threshold', () => {
+  // Out at 100-120, fine until 150, out again: 29 s of clean time between, so it's one incident throughout.
+  const records = ledger({ to: 200, outcome: (t, k) => (t !== 'lan-gateway' && (between(k, 100, 120) || k >= 150) ? 'lost' : 'ok') })
+    .sort((a, b) => a.sendWall - b.sendWall);
+  const classifier = createClassifier({ config: CONFIG });
+  const seen = [];
+  let i = 0;
+  for (let now = 100; now <= 200; now += 0.5) {
+    while (i < records.length && records[i].sendWall < T0 + now) classifier.ingest(records[i++]);
+    for (const e of classifier.evaluate(T0 + now).events) seen.push(e.event);
+  }
+  assert.equal(seen.filter((e) => e === 'open').length, 1);
+  assert.equal(seen.filter((e) => e === 'closed').length, 0, seen.join(' '));
+});
+
+test('a reply silence stops where measurement stops: time on both sides of a sender gap never adds up', () => {
+  // 1.5 s without replies before a gap, then 0.6 s after it.
+  const records = [];
+  const add = (seq, sendWall, reply) => {
+    records.push({ type: 'sent', session: 's', target: '1.1.1.1', seq, sendWall, ok: true });
+    records.push({ type: 'final', session: 's', target: '1.1.1.1', seq, sendWall, ...(reply ? { outcome: 'on_time', rttMs: 10, replyWall: sendWall + 0.01 } : { outcome: 'unmeasured' }) });
+  };
+  for (let k = 0; k < 50; k += 1) add(k + 1, T0 + k, true);
+  add(51, T0 + 50, false);
+  records.push({ type: 'unmeasured', from: T0 + 50.5, to: T0 + 100 });
+  for (let k = 100; k < 150; k += 1) add(k + 1, T0 + k + 0.6, true);
+  const t = analyze(records, { from: T0, now: T0 + 150, config: { targets: { internet: ['1.1.1.1'] }, replay: true } }).timelines['1.1.1.1'];
+  assert.equal(t.impaired.length, 0, JSON.stringify(t.impaired));
+  assert.equal(iv.overlap(t.known, T0 + 50.5, T0 + 100), 0, 'the ledger\'s unmeasured span is never known');
+});
+
+test('a slow period does not close during an outage', () => {
+  const records = ledger({ to: 600, outcome: (t, k) => {
+    if (t === 'lan-gateway') return 'ok';
+    if (between(k, 100, 250)) return 800;
+    if (between(k, 250, 400)) return 'lost';
+    return 'ok';
+  } });
+  const slow = run(records, 330).incidents.find((i) => i.type === 'slow');
+  assert.ok(slow);
+  assert.equal(slow.open, true, 'outage time is not "under the threshold"');
+});
+
+test('DNS rounds separated by stale time are not "in a row"', () => {
+  const pings = ledger({ to: 4000 });
+  const round = (r, wall, ok) => ['router', '1.1.1.1'].map((resolver) => ({ type: 'attempt', probe: 'dns', round: r, resolver, wall: T0 + wall, ok }));
+  const result = run([...pings, ...round(1, 100, false), ...round(2, 3000, false), ...round(3, 3010, true), ...round(4, 3020, true)], 4000);
+  assert.equal(result.incidents.length, 0);
+});
+
+test('one-provider incidents for different targets never hide each other', () => {
+  // One provider needs the others fine, so two can't overlap in time; this checks each is reported on its own.
+  const records = ledger({ to: 3000, outcome: (t, k) => ((t === '1.1.1.1' && between(k, 100, 140)) || (t === '9.9.9.9' && between(k, 300, 340)) ? 'lost' : 'ok') })
+    .sort((a, b) => a.sendWall - b.sendWall);
+  const classifier = createClassifier({ config: CONFIG, windowS: 300, keepBeforeS: 60 });
+  const opened = [];
+  let i = 0;
+  for (let now = 10; now <= 3000; now += 10) {
+    while (i < records.length && records[i].sendWall < T0 + now) classifier.ingest(records[i++]);
+    for (const e of classifier.evaluate(T0 + now).events) if (e.event === 'open') opened.push(e.incident.target ?? e.incident.type);
+  }
+  assert.deepEqual(opened, ['1.1.1.1', '9.9.9.9']);
+});
+
+test('updates are throttled while an incident stays open', () => {
+  const records = ledger({ to: 400, outcome: (t, k) => (t !== 'lan-gateway' && between(k, 100, 300) ? 'lost' : 'ok') })
+    .sort((a, b) => a.sendWall - b.sendWall);
+  const classifier = createClassifier({ config: CONFIG });
+  let updates = 0;
+  let i = 0;
+  for (let now = 100; now <= 300; now += 2) {
+    while (i < records.length && records[i].sendWall < T0 + now) classifier.ingest(records[i++]);
+    updates += classifier.evaluate(T0 + now).events.filter((e) => e.event === 'update').length;
+  }
+  assert.ok(updates <= 25, `${updates} updates over 200 s`);
+});
+
+test('an incident open longer than the look-back keeps its id and start', () => {
+  const config = { ...CONFIG, settings: { maxLookbackS: 300 } };
+  const records = ledger({ to: 1000, outcome: (t, k) => (t !== 'lan-gateway' && k >= 100 ? 'lost' : 'ok') })
+    .sort((a, b) => a.sendWall - b.sendWall);
+  const classifier = createClassifier({ config, windowS: 120, keepBeforeS: 30 });
+  const events = [];
+  let i = 0;
+  for (let now = 10; now <= 1000; now += 10) {
+    while (i < records.length && records[i].sendWall < T0 + now) classifier.ingest(records[i++]);
+    events.push(...classifier.evaluate(T0 + now).events);
+  }
+  assert.equal(events.filter((e) => e.event === 'open').length, 1);
+  assert.equal(events.filter((e) => e.event === 'withdrawn').length, 0);
+  const [open] = classifier.open();
+  assert.ok(open.start < T0 + 101 && open.lookbackCapped);
 });

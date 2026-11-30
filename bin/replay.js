@@ -19,18 +19,19 @@ const PING = /^PING (\S+) \(([\d.]+)\)/;
 
 // One log → sent/final records, flagged replay. Sends are inferred from sequence numbers: a reply's send time
 // is its arrival minus its RTT; a sequence with no reply is placed by the interval from the nearest reply.
-// A sequence that never got a reply is lost, unless it was sent within the horizon of the log's end, where
+// A sequence that never got a reply is lost, unless it was sent within the horizon of its session's end, where
 // its reply could still have been coming: that one is unmeasured.
 function parseLog(text, { target, intervalS = 1, settings = DEFAULT_SETTINGS, sessionPrefix = target } = {}) {
   const sessions = [];
   let current = null;
   let lastStamp = null;
-  const begin = (label) => { current = { label, replies: new Map(), seen: new Set(), maxSeq: 0 }; sessions.push(current); };
+  const begin = (label) => { current = { label, replies: new Map(), seen: new Set(), maxSeq: 0, lastStamp: null }; sessions.push(current); };
   for (const raw of text.split('\n')) {
     const stamp = STAMP.exec(raw);
     const line = stamp ? raw.slice(stamp[0].length) : raw;
     const ts = stamp ? Number(stamp[1]) : null;
     if (ts != null) lastStamp = ts;
+    if (ts != null && current) current.lastStamp = ts;
     const ping = PING.exec(line);
     if (ping) { begin(ping[2]); continue; }
     if (/ping statistics ---/.test(line)) { current = null; continue; }
@@ -41,8 +42,9 @@ function parseLog(text, { target, intervalS = 1, settings = DEFAULT_SETTINGS, se
     if (!Number.isInteger(seq)) continue;
     // ping restarted without a header: a sequence number that has already been answered (DUPs are skipped
     // above), or one far below the highest seen. A late reply comes at most a horizon's worth of sends back.
-    const restarted = current && reply && (current.replies.has(seq) || seq < current.maxSeq - (settings.horizonS / intervalS + 10));
+    const restarted = current && ((reply && current.replies.has(seq)) || seq < current.maxSeq - (settings.horizonS / intervalS + 10));
     if (!current || restarted) begin(current?.label);
+    if (ts != null) current.lastStamp = ts;
     current.seen.add(seq);
     current.maxSeq = Math.max(current.maxSeq, seq);
     if (reply && ts != null) current.replies.set(seq, { replyWall: ts, rttMs: Number(reply[2]) });
@@ -67,7 +69,7 @@ function parseLog(text, { target, intervalS = 1, settings = DEFAULT_SETTINGS, se
       let final;
       if (got && got.rttMs <= settings.horizonS * 1000) {
         final = { outcome: got.rttMs / 1000 > lateS ? 'late' : 'on_time', rttMs: got.rttMs, replyWall: got.replyWall };
-      } else if (lastStamp != null && sendWall > lastStamp - settings.horizonS) {
+      } else if (session.lastStamp != null && sendWall > session.lastStamp - settings.horizonS) {
         final = { outcome: 'unmeasured' };
       } else {
         final = { outcome: 'lost' };

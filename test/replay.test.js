@@ -101,5 +101,18 @@ test('parseLog: no-answer lines, duplicates, sequence resets, and sends too clos
     '1.1.1.1#2:1:on_time', '1.1.1.1#2:2:on_time']);
   const near = parseLog(text, { target: '1.1.1.1', settings: { lateMs: 2000, horizonS: 300 } }).records
     .filter((r) => r.type === 'final' && r.seq === 4);
-  assert.equal(near[0].outcome, 'unmeasured', 'within the horizon of the log\'s end, a missing reply could still have come');
+  assert.equal(near[0].outcome, 'unmeasured', 'within the horizon of the session\'s end, a missing reply could still have come');
+});
+
+test('parseLog: a restart that begins with no-answer lines starts a new session; each session judges its own end', () => {
+  const lines = ['PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.'];
+  for (let k = 1; k <= 300; k += 1) if (k !== 150) lines.push(`[${1000 + k}.000000] 64 bytes from 1.1.1.1: icmp_seq=${k} ttl=52 time=20.0 ms`);
+  lines.push('[5000.000000] no answer yet for icmp_seq=1');
+  lines.push('[5001.000000] 64 bytes from 1.1.1.1: icmp_seq=2 ttl=52 time=20.0 ms');
+  const { records } = parseLog(lines.join('\n'), { target: '1.1.1.1', settings: { lateMs: 2000, horizonS: 90 } });
+  const sessions = new Set(records.map((r) => r.session));
+  assert.equal(sessions.size, 2);
+  const lost150 = records.find((r) => r.type === 'final' && r.seq === 150 && r.session === '1.1.1.1#1');
+  assert.equal(lost150.outcome, 'lost', 'judged against its own session\'s end, not the file\'s');
+  assert.ok(records.filter((r) => r.session === '1.1.1.1#2').every((r) => r.sendWall > 4900));
 });
