@@ -12,6 +12,6 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "test": "node --test",
-    "check": "node --check server.js && node --check lib/ping-probe.js && node --check lib/intervals.js && node --check lib/classify.js && node --check bin/replay.js && python3 -I -m py_compile bin/icmp-sender.py"
+    "check": "node --check server.js && for f in lib/*.js bin/replay.js; do node --check $f || exit 1; done && python3 -I -m py_compile bin/icmp-sender.py"
   }
 }
