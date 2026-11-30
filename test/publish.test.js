@@ -98,9 +98,14 @@ test('a snapshot: built outside history/, complete, with unchanged files hard-li
   assert.ok(third.linked >= 1);
   const [a, b] = publisher.snapshots();
   assert.equal(publisher.snapshots().length, 2, 'older snapshots are deleted');
-  assert.deepEqual(fs.readdirSync(store.paths.liveDir).filter((n) => n.startsWith('.trash-')), [], 'by way of live/.trash, then gone');
   const ino = (s) => fs.statSync(path.join(s.dir, 'hours', '2027-01.ndjson.gz')).ino;
   assert.equal(ino(a), ino(b), 'the unchanged file is one file, linked');
+  const trash = () => fs.readdirSync(store.paths.liveDir).filter((n) => n.startsWith('.trash-'));
+  assert.equal(trash().length, 1, 'the retired snapshot waits in live/ (a backup may still be reading it)');
+  clock.now += 1;
+  await publisher.publish();
+  assert.equal(trash().length, 1, 'the earlier one is gone at the next publish; the newly retired one waits');
+  assert.equal(publisher.snapshots().length, 2);
   await collector.stop();
 });
 
