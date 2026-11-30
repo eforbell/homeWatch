@@ -1,6 +1,6 @@
 # Plan: Home Watch phase 2 — is it the Wi-Fi or the internet?
 
-Status: draft for the operator's review. Revised after Codex rounds 1 to 3 (see the end). Nothing here is built
+Status: draft for the operator's review. Revised through Codex round 4, which approved (see the end). Nothing here is built
 yet.
 
 
@@ -346,8 +346,10 @@ The reply carries the probe's settings, as data, and the server's receive and se
 exchange. If Home Watch is unreachable, the probe keeps up to 24 hours of minute summaries and sends them oldest
 first, split into requests that fit the 256 KB limit. Anything older is dropped, but **never silently**: the
 probe sends an **expired** record for the batch sequence numbers it dropped, with the time span they covered.
-Home Watch logs it like a batch, marks that span not measuring, and counts those sequence numbers as accounted
-for. Home Watch rejects minutes more than 24 hours old or more
+Home Watch logs it like a batch and counts those sequence numbers as accounted for. It applies only to sequence
+numbers Home Watch **doesn't** already have: a batch that was committed but whose acknowledgement was lost keeps
+its measurements, and only the truly missing span is marked not measuring.
+ Home Watch rejects minutes more than 24 hours old or more
 than a minute in the future, and accepts nothing while a restore runs (503; the probe retries).
 
 **Clocks.** Each report carries the probe's send time, and the reply carries Home Watch's receive and send times;
@@ -694,3 +696,6 @@ resolved. What changed:
 | An exchange could straddle the clock step it isolates | An exchange whose two probe timestamps are in different epochs is rejected. The watermark is epoch-corrected before comparison, and an uncalibrated one doesn't advance. |
 | Closing the check at 30 s dropped slow final echoes | Sending stops at 30 s; outstanding challenges run to their 2 s deadlines before the result is saved. |
 | Nits | A different MAC seen at any time means `new_router`; only a missing entry is tolerated. A provisional check keeps its original finalization time across a restart. |
+
+**Codex round 4** approved, with one nit: an expired record now covers only sequence numbers Home Watch doesn't
+already have, so a committed batch whose acknowledgement was lost keeps its measurements.
