@@ -251,3 +251,29 @@ test('the rebuild follows an outage across chunks until it ends: one incident, n
   assert.ok(fin.incident.spanS > 4000 && fin.incident.spanS < 4300, `span ${fin.incident.spanS}`);
   await store.close();
 });
+
+test('a restore taken during a long outage never counts the outage twice', async () => {
+  const dir = tmp();
+  // Down from T0 + 100 for 90 minutes; the snapshot is taken an hour in, while it is open.
+  const down = outage(T0 + 100, T0 + 100 + 5400);
+  let { clock, store, collector, advance } = await running(dir, T0);
+  advance(T0 + 100 + 3600, down);
+  const publisher = createPublisher({ store, config: CONFIG, now: () => clock.now });
+  await publisher.publish();
+  const archive = homeBaseBackup(dir);
+  advance(T0 + 100 + 5400 + 600, down);
+  await collector.stop();
+
+  homeBaseRestore(dir, archive);
+  clock = { now: T0 + 100 + 5400 + 700 };
+  store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
+  const after = createPublisher({ store, config: CONFIG, now: () => clock.now });
+  const rebuilt = await after.restore(after.detect().snapshot, DEFAULT_SETTINGS);
+  await store.flush();
+  const journal = store.readJournal();
+  assert.ok(journal.some((e) => e.event === 'closed_at_restore'), 'the open outage is closed at the watermark');
+  const rebuiltOpens = journal.filter((e) => e.event === 'open' && e.rebuilt);
+  for (const e of rebuiltOpens) assert.ok(e.incident.start >= clock.now - 5400 - 700 + 3600 - 1, `rebuilt incident at ${e.incident.start - T0}`);
+  assert.ok(rebuilt.incidents <= 1, 'at most the part after the watermark, as its own incident');
+  await store.close();
+});
