@@ -13,11 +13,16 @@ const { createCollector } = require('../lib/collector');
 const { createPublisher } = require('../lib/publish');
 const { createStore } = require('../lib/store');
 
+// Every temporary directory a test makes is removed when the file's tests finish.
+const made = [];
+test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+const mkdtemp = (prefix) => { const d = fs.mkdtempSync(prefix); made.push(d); return d; };
+
 const T0 = Date.UTC(2027, 0, 15, 12) / 1000;
 const INTERNET = ['1.1.1.1', '8.8.8.8', '9.9.9.9'];
 const CONFIG = { node: 'n1', targets: { gateway: 'lan-gateway', internet: INTERNET }, settings: DEFAULT_SETTINGS };
 const noTimers = { setInterval: () => 0, clearInterval: () => {} };
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hw-publish-'));
+const tmp = () => mkdtemp(path.join(os.tmpdir(), 'hw-publish-'));
 
 function fakeProbe() {
   const probe = new EventEmitter();

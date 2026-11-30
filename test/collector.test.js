@@ -10,6 +10,11 @@ const path = require('path');
 const { createCollector } = require('../lib/collector');
 const { createStore } = require('../lib/store');
 
+// Every temporary directory a test makes is removed when the file's tests finish.
+const made = [];
+test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+const mkdtemp = (prefix) => { const d = fs.mkdtempSync(prefix); made.push(d); return d; };
+
 const T0 = 1_800_000_000;
 const INTERNET = ['1.1.1.1', '8.8.8.8', '9.9.9.9'];
 const CONFIG = { node: 'n1', targets: { gateway: 'lan-gateway', internet: INTERNET } };
@@ -49,7 +54,7 @@ const noTimers = { setInterval: () => 0, clearInterval: () => {} };
 const events = (store) => store.readJournal().map((e) => e.event);
 
 test('an incident is journaled once each as open, closed and finalized, with its clip job; minutes are written once final', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const dir = mkdtemp(path.join(os.tmpdir(), 'hw-col-'));
   const clock = { now: T0 };
   const store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
   const probe = fakeProbe();
@@ -77,7 +82,7 @@ test('an incident is journaled once each as open, closed and finalized, with its
 });
 
 test('after a crash: the open incident is closed at the last heartbeat, the gap is recorded, and nothing is reported twice', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const dir = mkdtemp(path.join(os.tmpdir(), 'hw-col-'));
   const clock = { now: T0 };
   const lost = (t, k) => INTERNET.includes(t) && k >= 100 && k < 200;
   let store = createStore({ dir, timezone: 'UTC', node: 'n1', flushMs: 0, syncMs: 0 });
@@ -120,7 +125,7 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
 });
 
 test('a clean stop writes a heartbeat, so the next start records only the real gap', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const dir = mkdtemp(path.join(os.tmpdir(), 'hw-col-'));
   const clock = { now: T0 };
   const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
   const probe = fakeProbe();
@@ -132,7 +137,7 @@ test('a clean stop writes a heartbeat, so the next start records only the real g
 });
 
 test('an outage that continues through a restart is recorded after it, as a new incident', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const dir = mkdtemp(path.join(os.tmpdir(), 'hw-col-'));
   const clock = { now: T0 };
   const lost = (t, k) => INTERNET.includes(t) && k >= 100 && k < 1000;
   let store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
@@ -159,7 +164,7 @@ test('an outage that continues through a restart is recorded after it, as a new 
 });
 
 test('a failing heartbeat write or minute pass is logged, never fatal', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const dir = mkdtemp(path.join(os.tmpdir(), 'hw-col-'));
   const clock = { now: T0 };
   const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
   store.writeHeartbeat = () => Promise.reject(new Error('ENOSPC: no space left on device'));
@@ -183,7 +188,7 @@ test('a failing heartbeat write or minute pass is logged, never fatal', async ()
 });
 
 test('minutes are written only once every send in them is final: none counts a send as unmeasured', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-col-'));
+  const dir = mkdtemp(path.join(os.tmpdir(), 'hw-col-'));
   const clock = { now: T0 };
   const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
   const probe = fakeProbe();
