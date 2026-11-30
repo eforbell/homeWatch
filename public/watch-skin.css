@@ -55,7 +55,7 @@ body { background: var(--bg); color: var(--text); font-family: var(--font-sans);
 .segmented button[aria-selected="true"] { background: var(--accent-soft-strong); color: var(--text); }
 
 /* Latency strip */
-.strip svg { display: block; width: 100%; height: 160px; }
+.strip svg { display: block; max-width: 100%; height: 160px; }
 .strip .grid { stroke: var(--border-subtle); stroke-width: 1; }
 .strip .axis { fill: var(--muted); font-size: 10px; font-family: var(--font-mono); }
 .strip .stall { fill: var(--bad); opacity: 0.35; }

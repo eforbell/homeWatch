@@ -9,7 +9,8 @@
   };
 
   function preferred() {
-    const saved = localStorage.getItem(KEY);
+    let saved = null;
+    try { saved = localStorage.getItem(KEY); } catch { /* private mode: follow the system */ }
     if (saved === 'light' || saved === 'dark') return saved;
     return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
   }
@@ -30,7 +31,7 @@
     apply(preferred());
     document.querySelectorAll('[data-theme-toggle]').forEach((b) => b.addEventListener('click', () => {
       const next = (document.documentElement.dataset.theme === 'light') ? 'dark' : 'light';
-      localStorage.setItem(KEY, next);
+      try { localStorage.setItem(KEY, next); } catch { /* not remembered; still applied */ }
       apply(next);
     }));
   });

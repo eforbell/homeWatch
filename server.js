@@ -141,10 +141,11 @@ function createServer({ probe, state = {}, api = null }) {
       if (state.restoring) return sendJson(res, 200, { ok: true, restoring: true, collector });
       return sendJson(res, collector.alive ? 200 : 503, { ok: collector.alive, collector });
     }
-    if (api && pathname === '/api/status' && reading) {
-      if (state.restoring) return sendJson(res, 200, { ready: false, restoring: true });
-      return sendJson(res, 200, api.status());
+    // While a restore is rebuilding, history is being rewritten: every read says so instead of answering half.
+    if (api && reading && state.restoring && /^\/api\/(status|history|series|heatmap|incidents)$/.test(pathname)) {
+      return sendJson(res, 200, { ready: false, restoring: true });
     }
+    if (api && pathname === '/api/status' && reading) return sendJson(res, 200, api.status());
     const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
     if (api && pathname === '/api/history' && reading) {
       const body = api.history({ from: num('from'), to: num('to') });

@@ -58,6 +58,7 @@
   // ── The answer and the tiles ─────────────────────────────────────────────────────────────────────────
   function renderStatus(body) {
     if (!body.ready) {
+      $('answer').className = 'answer tone-unknown';
       $('headline').textContent = body.restoring ? 'Restoring' : 'Checking…';
       $('sentence').textContent = body.restoring ? 'Home Watch is rebuilding its history after a restore.' : 'Home Watch is starting up.';
       return;
@@ -133,10 +134,11 @@
 
   // ── The latency strip ────────────────────────────────────────────────────────────────────────────────
   function renderStrip(body) {
-    const W = 600;
+    // Drawn at the element's own width, so the axis text is never stretched.
+    const W = Math.max(280, Math.round($('strip').clientWidth || 600));
     const H = 160;
     const pad = { l: 34, r: 6, t: 8, b: 18 };
-    const node = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' });
+    const node = svg('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H });
     const x = (t) => pad.l + ((t - body.from) / (body.to - body.from)) * (W - pad.l - pad.r);
     const maxMs = 60000;
     const y = (v) => pad.t + (1 - Math.log10(Math.max(v, 1)) / Math.log10(maxMs)) * (H - pad.t - pad.b);
@@ -169,7 +171,7 @@
     }
     if (current.length) segments.push(current);
     node.append(svg('path', { class: 'line', d: segments.map((seg) => `M${seg.join('L')}`).join(' ') }));
-    const ticks = hours <= 1 ? 4 : 6;
+    const ticks = W < 420 ? (hours <= 1 ? 3 : 4) : (hours <= 1 ? 4 : 6);
     for (let i = 0; i <= ticks; i += 1) {
       const t = body.from + ((body.to - body.from) * i) / ticks;
       const label = svg('text', { class: 'axis', x: Math.min(Math.max(x(t), pad.l + 14), W - 20), y: H - 4, 'text-anchor': 'middle' });
@@ -225,6 +227,9 @@
   }
   let showAll = false;
 
+  // Incidents someone has opened stay open across the minutely refresh.
+  const opened = new Set();
+
   function incident(inc) {
     const node = el('div', { class: 'incident' });
     const button = el('button', { type: 'button', 'aria-expanded': 'false' });
@@ -244,12 +249,14 @@
     if (inc.rebuilt) chips.append(el('span', { class: 'chip-s' }, 'rebuilt after restore'));
     button.append(chips);
     const detail = el('div', { class: 'incident-detail hidden' });
-    button.addEventListener('click', () => {
-      const show = detail.classList.contains('hidden');
+    const toggle = (show) => {
       if (show && !detail.childElementCount) detail.append(...details(inc));
       detail.classList.toggle('hidden', !show);
       button.setAttribute('aria-expanded', String(show));
-    });
+      if (show) opened.add(inc.id); else opened.delete(inc.id);
+    };
+    button.addEventListener('click', () => toggle(detail.classList.contains('hidden')));
+    if (opened.has(inc.id)) toggle(true);
     node.append(button, detail);
     return node;
   }
@@ -303,15 +310,22 @@
     getJson(`api/series?hours=${hours}`).then(renderStrip).catch(() => {});
   }));
 
+  // One pair of timers at most, running only while the page is visible (a preloaded or background tab doesn't poll).
   let fast = null;
   let slow = null;
+  function stop() {
+    clearInterval(fast);
+    clearInterval(slow);
+    fast = null;
+    slow = null;
+  }
   function start() {
+    stop();
     refreshStatus();
     refreshSlow();
     fast = setInterval(refreshStatus, 2000);
     slow = setInterval(refreshSlow, 60000);
   }
-  function stop() { clearInterval(fast); clearInterval(slow); }
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else start(); });
-  start();
+  if (!document.hidden) start();
 }());
