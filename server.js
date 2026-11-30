@@ -196,8 +196,8 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       return sendJson(res, 200, { notes: writes.notes({ from: num('from'), to: num('to') }) });
     }
     if (writes && reading && pathname === '/api/settings') return sendJson(res, 200, writes.settings());
-    if (reports && req.method === 'GET' && pathname === '/api/report.csv') {
-      reports.csv(res, searchParams).catch((error) => {
+    if (reports && req.method === 'GET' && (pathname === '/api/report.csv' || pathname === '/api/report.pdf')) {
+      (pathname.endsWith('.pdf') ? reports.pdf(res, searchParams) : reports.csv(res, searchParams)).catch((error) => {
         if (res.headersSent) { res.destroy(); return; }
         const known = error instanceof ReportError;
         sendJson(res, known ? error.status : 500, { error: known ? error.message : 'The report failed.', code: known ? error.code : undefined });
