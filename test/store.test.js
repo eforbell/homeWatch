@@ -11,7 +11,12 @@ const { createStore, parseRawLine, rawLine } = require('../lib/store');
 const { EDGES, bucketOf, mergeRows, percentile, summarizeMinute } = require('../lib/summary');
 const { analyze } = require('../lib/classify');
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hw-store-'));
+// Every temporary directory a test makes is removed when the file's tests finish.
+const made = [];
+test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+const mkdtemp = (prefix) => { const d = fs.mkdtempSync(prefix); made.push(d); return d; };
+
+const tmp = () => mkdtemp(path.join(os.tmpdir(), 'hw-store-'));
 const NY_MIDNIGHT = Date.UTC(2026, 10, 29, 5, 0, 0) / 1000; // 2026-11-29 00:00 in America/New_York (EST)
 
 test('raw lines round-trip, including failed sends and finals without replies', () => {

@@ -12,6 +12,11 @@ const { createCollector } = require('../lib/collector');
 const { createCompactor, gzipInPlace } = require('../lib/compact');
 const { createStore, readLines } = require('../lib/store');
 
+// Every temporary directory a test makes is removed when the file's tests finish.
+const made = [];
+test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+const mkdtemp = (prefix) => { const d = fs.mkdtempSync(prefix); made.push(d); return d; };
+
 const DAY0 = Date.UTC(2027, 0, 15) / 1000; // 2027-01-15 00:00 UTC
 const INTERNET = ['1.1.1.1', '8.8.8.8', '9.9.9.9'];
 const CONFIG = { node: 'n1', targets: { gateway: 'lan-gateway', internet: INTERNET } };
@@ -47,7 +52,7 @@ async function collect(dir, { start, end, lost = () => false, timezone = 'UTC' }
   return clock;
 }
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hw-compact-'));
+const tmp = () => mkdtemp(path.join(os.tmpdir(), 'hw-compact-'));
 
 test('closing a day: hours from its minutes, the day gzipped, readable as before, and closed only once', async () => {
   const dir = tmp();
