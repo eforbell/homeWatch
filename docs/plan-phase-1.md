@@ -555,7 +555,7 @@ Timestamps are written two ways: as ISO 8601 UTC, and in the household time with
    - A headline sentence. Example: "LAN gateway: 0 lost of 1,209,600. Beyond the router: 14 incidents, 6 m 12 s
      impaired, longest 32 s; ISP first hop also silent in 11 of 14."
 2. **Incident table**, with verdicts and first-hop findings.
-3. **Daily impaired-minutes bars** and the **time-of-day heatmap**, drawn as vectors.
+3. **Daily impaired-minutes bars** and **impaired minutes by time of day** (24 bars; the live page keeps the day-by-hour heatmap), drawn as vectors.
 4. **Notes timeline**, if included.
 5. **Method and limits:**
    - which probes, at what rate;
