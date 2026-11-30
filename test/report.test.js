@@ -85,7 +85,9 @@ function get(base, p, headers = {}) {
 async function serve(opts, fn) {
   const server = createServer({ probe: { health: () => ({ alive: true, lastSampleAgeS: 0 }) }, ...opts });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  try { await fn((p, h) => get(`http://127.0.0.1:${server.address().port}`, p, h)); } finally { server.close(); }
+  const call = (p, h) => get(`http://127.0.0.1:${server.address().port}`, p, h);
+  call.port = server.address().port;
+  try { await fn(call); } finally { server.close(); }
 }
 
 // Parses RFC 4180 (quotes, doubled quotes, CRLF, line breaks inside quotes).
@@ -295,4 +297,102 @@ test('a day of raw samples streams without holding up the event loop', async () 
   h.disable();
   assert.equal(rows, 1 + 86400 * labels.length);
   assert.ok(h.max / 1e6 < 60, `the event loop was held up ${Math.round(h.max / 1e6)} ms`);
+});
+
+test('the PDF: built in a worker, same opt-ins and limits; its content carries no address outside the allowlist', async () => {
+  const { reports, end, store, notes } = await world();
+  const { reportData } = require('../lib/report-data');
+  // The PDF renders only this data: check it for every opt-in combination.
+  for (const ip of [false, true]) {
+    const data = reportData({ store, notes: ip ? notes.list() : null, timezone: 'America/New_York', internet: INTERNET, from: T0, to: end, ip, now: end });
+    const text = JSON.stringify(data);
+    for (const address of [GATEWAY, FIRST_HOP, CUSTOM]) assert.ok(!text.includes(address), `report data leaks ${address}`);
+    assert.equal(text.includes(EGRESS), ip, 'the egress IP only when asked');
+    assert.ok(!text.includes('Parent'));
+    assert.equal(data.incidents.length, 1);
+    assert.match(data.headline, /^LAN gateway: 0 lost of \d+\. Internet: 1 incident, 2\d s impaired, longest 2\d s\. 1 beyond the router\.$/, 'an undetermined first hop (no 10-minute baseline yet) is not quoted');
+    assert.deepEqual(data.probes.map((p) => p.name), ['LAN gateway', 'ISP first hop', '1.1.1.1', '8.8.8.8', 'Internet target 1']);
+  }
+  await serve({ reports }, async (call) => {
+    const res = await call(`/api/report.pdf?from=${T0}&to=${end}&notes=1`);
+    assert.equal(res.status, 200, res.text.slice(0, 200));
+    assert.equal(res.headers['content-type'], 'application/pdf');
+    assert.match(res.headers['content-disposition'], /home-watch-report-2027-01-15-to-2027-01-15\.pdf/);
+    assert.ok(res.text.startsWith('%PDF-'));
+    assert.match(res.text, /\/Count 3\b|\/Count [1-4]\b/, 'a few pages, not one per footer');
+    assert.equal((await call(`/api/report.pdf?from=${end}&to=${T0}`)).status, 400);
+    assert.equal((await call(`/api/report.pdf?from=${T0 - 400 * 86400}&to=${end}`)).status, 400);
+  });
+  const restoring = createReports({ store, notes, state: { restoring: true }, now: () => end });
+  await assert.rejects(restoring.pdf(null, new URLSearchParams()), (e) => e.status === 503);
+});
+
+test('the PDF renderer: empty ranges draw labeled frames; characters outside the PDF fonts print as "?"', async () => {
+  const { render, printable } = require('../lib/pdf');
+  assert.equal(printable('café “ok” – 😀 漢'), 'café “ok” – ? ?');
+  const empty = {
+    range: { from: '2027-01-15 03:00:00 -05:00', to: '2027-01-16 03:00:00 -05:00', fromT: T0, toT: T0 + 86400, timezone: 'America/New_York', days: 1 },
+    generated: '2027-01-16 03:00:00 -05:00', tier: null, rows: 0, headline: 'No internet incidents in this range.', probes: [], incidents: [], otherKinds: {},
+    daily: [], byHour: Array.from({ length: 24 }, () => ({ impairedMin: 0, knownMin: 0 })), restarts: 0, unmeasured: 0, egress: null, currentEgress: null, notes: [],
+  };
+  const pdf = await render(empty);
+  assert.ok(pdf.subarray(0, 5).toString() === '%PDF-' && pdf.length > 1000);
+});
+
+// The text of an uncompressed pdfkit PDF: each TJ array's hex strings, decoded (standard fonts are WinAnsi).
+function pdfText(buffer) {
+  const raw = buffer.toString('latin1');
+  const lines = [];
+  for (const m of raw.matchAll(/\[([^\]]*)\]\s*TJ/g)) {
+    lines.push([...m[1].matchAll(/<([0-9a-fA-F]*)>/g)].map((h) => Buffer.from(h[1], 'hex').toString('latin1')).join(''));
+  }
+  return lines.join('\n');
+}
+
+test('PDF requests with the opt-ins missing, 0, false, yes and 1: addresses never; the egress IP and notes only on exactly 1', async () => {
+  const { store, notes, end } = await world();
+  const reports = createReports({ store, notes, timezone: 'America/New_York', internet: INTERNET, now: () => end, pdfCompress: false });
+  await serve({ reports }, async (call) => {
+    for (const flag of [null, '0', 'false', 'yes', '1']) {
+      const q = new URLSearchParams({ from: String(T0), to: String(end) });
+      if (flag != null) { q.set('ip', flag); q.set('notes', flag); }
+      const res = await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${call.port}/api/report.pdf?${q}`, (r) => { const c = []; r.on('data', (d) => c.push(d)); r.on('end', () => resolve({ status: r.statusCode, body: Buffer.concat(c) })); }).on('error', reject);
+      });
+      assert.equal(res.status, 200);
+      const text = pdfText(res.body);
+      assert.match(text, /Home internet report/, 'the text is readable');
+      assert.match(text, /Internet target 1/);
+      for (const address of [GATEWAY, FIRST_HOP, CUSTOM]) assert.ok(!text.includes(address), `PDF ${flag} leaks ${address}`);
+      assert.equal(text.includes(EGRESS), flag === '1', `PDF ${flag}: the egress IP only with ip=1`);
+      assert.equal(text.includes('bars on the modem'), flag === '1', `PDF ${flag}: notes only with notes=1`);
+      assert.ok(!text.includes('Parent'), 'no note authors');
+    }
+  });
+});
+
+test('a PDF worker that crashes, exits without a report or hangs releases the slot; CSV and PDF share it', async () => {
+  const { store, notes, end, dir } = await world();
+  const stub = (name, body) => { const f = path.join(dir, name); fs.writeFileSync(f, body); return f; };
+  const quiet = stub('quiet.js', 'process.exit(0);');
+  const crash = stub('crash.js', 'throw new Error("boom");');
+  const hang = stub('hang.js', 'setInterval(() => {}, 1000);');
+  const q = () => new URLSearchParams({ from: String(T0), to: String(end) });
+  const sink = () => { const s = new (require('stream').PassThrough)(); s.writeHead = () => {}; s.resume(); return s; };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    for (const worker of [quiet, crash]) {
+      const reports = createReports({ store, notes, now: () => end, pdfWorker: worker });
+      await assert.rejects(reports.pdf(sink(), q()), (e) => e.status === 500);
+      await reports.csv(sink(), new URLSearchParams({ kind: 'events', from: String(T0), to: String(end) })); // the slot is free
+    }
+    const reports = createReports({ store, notes, now: () => end, pdfWorker: hang, pdfTimeoutMs: 300 });
+    const pending = reports.pdf(sink(), q());
+    await assert.rejects(reports.csv(sink(), new URLSearchParams({ kind: 'events' })), (e) => e.status === 429, 'a CSV waits for the PDF');
+    await assert.rejects(pending, (e) => e.status === 500);
+    await reports.csv(sink(), new URLSearchParams({ kind: 'events', from: String(T0), to: String(end) }));
+  } finally {
+    console.warn = warn;
+  }
 });
