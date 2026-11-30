@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { DEFAULT_SETTINGS } = require('../lib/classify');
 const { createCollector } = require('../lib/collector');
 const { createStore } = require('../lib/store');
 
@@ -69,13 +70,13 @@ test('an incident is journaled once each as open, closed and finalized, with its
   for (const event of ['open', 'closed', 'finalized', 'clip_job']) assert.equal(journal.filter((e) => e.event === event).length, 1, event);
   const job = journal.find((e) => e.event === 'clip_job');
   const fin = journal.find((e) => e.event === 'finalized');
-  assert.ok(Math.abs(job.dueAt - (fin.incident.end + 690)) < 0.01);
+  assert.ok(Math.abs(job.dueAt - (fin.incident.end + 600 + DEFAULT_SETTINGS.horizonS)) < 0.01);
   assert.ok(journal.find((e) => e.event === 'open').incident.settings, 'thresholds kept on open');
 
   const minutes = store.readMinutes(store.dayOf(T0));
   const ts = minutes.map((m) => m.t);
   assert.deepEqual(ts, [...new Set(ts)].sort((a, b) => a - b), 'each minute once, in order');
-  assert.ok(ts.every((t) => t + 60 + 90 <= T0 + 400), 'only final minutes');
+  assert.ok(ts.every((t) => t + 60 + DEFAULT_SETTINGS.horizonS <= T0 + 400), 'only final minutes');
   assert.ok(minutes.find((m) => m.t === T0 + 60).quorum.impairedS > 9);
   // Raw data round-trips: every sent and final is there.
   assert.equal(store.readRaw(T0, T0 + 400).filter((r) => r.type === 'sent').length, 400 * 4);
