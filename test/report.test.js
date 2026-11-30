@@ -231,9 +231,14 @@ test('review fixes: exact 7-day limit, a future range, restoring, a stopped read
     assert.equal((await call(`/api/report.csv?kind=samples&from=${T - 7 * 86400 - 1}&to=${T}`)).status, 400);
     assert.equal((await call(`/api/report.csv?kind=events&from=${T + 3600}&to=${T + 7200}`)).status, 404, 'a range in the future has no data');
   });
-  // Restoring: 503, like writes.
+  // Restoring: 503, like writes, over HTTP too.
   const restoring = createReports({ store, notes, state: { restoring: true }, now: () => end });
   await assert.rejects(restoring.csv(null, new URLSearchParams({ kind: 'events' })), (e) => e.status === 503);
+  await serve({ reports: restoring }, async (call) => {
+    const res = await call(`/api/report.csv?kind=events&from=${T0}&to=${end}`);
+    assert.equal(res.status, 503);
+    assert.equal(JSON.parse(res.text).code, 'restoring');
+  });
   // "Internet target 1" is the same host in incidents and samples (numbered from the configured list).
   const numbered = createReports({ store, notes, internet: ['10.9.9.9', CUSTOM], now: () => end });
   const sink = () => { const s = new (require('stream').PassThrough)(); s.writeHead = () => {}; let text = ''; s.on('data', (c) => { text += c; }); s.text = () => text; return s; };

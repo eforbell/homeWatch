@@ -19,7 +19,7 @@ const { createPublisher } = require('./lib/publish');
 const { createApi } = require('./lib/api');
 const crypto = require('crypto');
 const { createNotes } = require('./lib/notes');
-const { createReports } = require('./lib/report');
+const { ReportError, createReports } = require('./lib/report');
 const { createSettings } = require('./lib/settings');
 const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
@@ -199,7 +199,8 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     if (reports && req.method === 'GET' && pathname === '/api/report.csv') {
       reports.csv(res, searchParams).catch((error) => {
         if (res.headersSent) { res.destroy(); return; }
-        sendJson(res, error.status && error.status < 500 ? error.status : 500, { error: error.status ? error.message : 'The report failed.', code: error.code });
+        const known = error instanceof ReportError;
+        sendJson(res, known ? error.status : 500, { error: known ? error.message : 'The report failed.', code: known ? error.code : undefined });
       });
       return;
     }
