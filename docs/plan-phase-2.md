@@ -1,6 +1,8 @@
 # Plan: Home Watch phase 2 — is it the Wi-Fi or the internet?
 
-Status: draft for the operator's review. Revised after Codex round 1 (see the end). Nothing here is built yet.
+Status: draft for the operator's review. Revised after Codex rounds 1 and 2 (see the end). Nothing here is built
+yet.
+
 
 ## Why
 
@@ -47,9 +49,11 @@ during the same seconds. Then it answers in one sentence.
 
 ### What it measures
 
-- **Round-trip time**, timed by the server: Home Watch sends a small numbered message over a WebSocket (below)
-  every 100 ms, the page echoes it at once, and the server times the round trip on its monotonic clock. Because
-  the server keeps the timings, the page never submits a result; nothing a browser sends can change the verdict.
+- **Round-trip time**, timed by the server: Home Watch sends a small challenge (a sequence number and a random
+  nonce) over a WebSocket (below) every 100 ms, the page echoes it at once, and the server times the round trip on
+  its monotonic clock. The server accepts **one echo per outstanding challenge**; a repeated, unknown or late
+  (over 2 s) echo is ignored and counted. Because the server keeps the timings, the page never submits a result;
+  nothing a browser sends can change the verdict.
 - **Jitter**: the mean absolute change between consecutive round trips (adjacent messages that both came back).
   This is the number games and speed tests call jitter. It is not RTP's smoothed jitter (RFC 3550). A steady
   30 ms is fine for most games; 8 ms jumping to 120 ms and back is what feels like lag.
@@ -73,8 +77,18 @@ The detail (median, jitter, spikes, a 30 s strip with both lines) sits under the
 1's tunable settings.
 
 **The internet half is provisional for two minutes.** Phase 1 settles a ping's fate only after its 120 s
-horizon. The page answers at once from the live readings, says "checking the internet's final numbers", and
-updates the sentence when those seconds are final. The saved result is the final one.
+horizon. So a check has a life of its own, separate from the socket:
+
+1. When the 30 s run ends, the server saves the result under a **run id** as `provisional`, with the internet
+   half taken from the live readings, and sends the run id and that verdict over the socket. The socket then
+   closes (it never lives past 60 s).
+2. The page shows the verdict, says "checking the internet's final numbers", and reads `api/checks/<run id>`
+   every 15 s.
+3. Once phase 1's horizon has passed the run's last second, the server recomputes the internet half from final
+   data and marks the result `final`. The page updates the sentence if it changed. A restart in between finalizes
+   it on start.
+
+History and reports show only final results.
 
 ### When the check gives no verdict
 
@@ -82,20 +96,28 @@ The check only means something if the messages crossed the home network and noth
 no verdict, and says why, when:
 
 - **The device isn't reaching the house over the home network.** Home Watch asks its own `tailscaled` for the
-  caller's peer (`tailscale status --json`): the connection must be **direct**, and the peer's current underlay
-  address must be **inside the home LAN's subnet**, the one Home Watch's own default route uses. A direct
-  connection from outside the house, a DERP relay or a peer relay all fail this. It's checked when the check
-  starts, every 5 s during it, and at the end; a path that changes voids the run. The caller is matched to its
-  peer by the tailnet address the ingress forwards.
+  caller's peer (`tailscale status --json`): the connection must be **direct** (not DERP, not a peer relay), and
+  the peer's current endpoint must be **inside the home LAN's subnet**, the one Home Watch's own default route
+  uses. A direct connection from outside the house fails this. The caller is matched to its peer by the tailnet
+  address the trusted ingress forwards. It's checked when the check starts, every 5 s, and at the end; a path
+  that differs at any of those voids the run. **The guarantee is about the path at each poll:** a change that
+  happens and reverts between two polls can go unseen, and the spike looks for a signal that would catch it.
+- **The caller can't be matched to a tailnet peer**, in either access mode (for example a host still on the old
+  TCP gateway, with no Serve in front). Then the check is **unavailable**, not run.
 - **The page wasn't in the foreground.** Browsers throttle background tabs, which would look like spikes. The page
-  reports visibility changes over the socket; a hidden page voids the run.
-- **Too few echoes.** Under 90% of the 300 messages answered *and* no gap explains it.
+  must report itself visible when it opens the socket, and reports visibility changes; a hidden page voids the
+  run.
+- **The run didn't establish or finish.** The first 10 challenges must be answered within 2 s, and the run must
+  last its full 30 s; closing early voids it.
+- **Too few echoes.** Under 90% of the 300 challenges answered, unless every missing one falls inside a gap that
+  has answered echoes on both sides, and at least half were answered. A device that answers nothing gets no
+  diagnosis.
 - **Home Watch itself was busy.** The server records its own event-loop delay during the check; over 20 ms voids
   the run. The worst phase 1 measured was 19 ms, during a large CSV export, so a check that overlaps a big report
   may be voided and should be run again.
 
-The message in each case is plain: "This check can't measure your Wi-Fi right now: your device is reaching the
-house through the internet."
+Each reason has its own plain message, for example "This check can't measure your Wi-Fi right now: your device
+is reaching the house through the internet," or "Keep this page open in front until the check finishes."
 
 Even a valid run measures the whole path from the device to the server: the device's own Wi-Fi stack and
 browser, the access point, the switch, the proxies on the server. Hence "your connection to the house", with Wi-Fi
@@ -109,8 +131,9 @@ answer on that device. The saved result holds the room, the member who ran it, a
 enrolled from the same tailnet device. Parents see the history of checks per room; that's how a pattern ("the den
 is always spiky after 8 pm") shows up before any probe is installed.
 
-In **local mode** checks run but aren't saved: there's no member to attribute them to, and saving would let
-anyone on the LAN write history.
+In **local mode** checks run (where the caller matches a tailnet peer, above) but aren't kept beyond their own
+two-minute life: there's no member to attribute them to, and keeping them would let anyone on the LAN write
+history.
 
 ### Why a WebSocket, and the one Home Base change it needs
 
@@ -129,7 +152,8 @@ catalog flag (`websocket: true`) that adds `proxy_http_version 1.1` and the `Upg
 include. It's a separate homeBase PR and needs the operator's OK.
 
 The spike benchmarks both transports through the deployed `/watch/` path. If the WebSocket can't get through
-cleanly, the fallback is plain requests at 4 per second, with its own, looser thresholds, and a caveat on the page.
+cleanly, the fallback would be plain requests at 4 per second. That fallback isn't specified here: if the spike
+chooses it, this plan is revised with its timing, thresholds and result rules before PR 5.
 
 ### Who may run a check
 
@@ -138,13 +162,15 @@ Running a check is a **reader** action: kids are its main users. Two routes:
 - **The upgrade, `api/check/ws`.** Node delivers WebSocket upgrades outside the ordinary request handler, so the
   gate runs explicitly on the `upgrade` event, before answering `101`:
   - the same identity check as any read;
-  - the exact `Origin` must be Home Watch's own (`APP_PUBLIC_URL`), since browsers send WebSocket upgrades across
+  - the `Origin` must equal Home Watch's own origin, `new URL(APP_PUBLIC_URL).origin` as phase 1 compares it,
+    since browsers send WebSocket upgrades across
     origins freely;
   - one check per member at a time, at most 60 s, inbound messages of at most 256 bytes and 20 per second;
     anything else closes the socket;
   - refused while a restore runs.
 - **Saving the result** isn't a route. The server saves the run it timed itself, when the run ends, with the member
-  from the upgrade's identity and the room the page sent when it opened.
+  from the upgrade's identity and the room the page sent when it opened. The page then reads it by run id
+  (`GET api/checks/<run id>`, readers) until it's final.
 
 ## Tier 2: background probes
 
@@ -174,9 +200,11 @@ Each minute the probe's results become a **minute summary per target**, mergeabl
 
 - counts: scheduled, answered, timed out, missed;
 - the exact min and max round trip, and phase 1's 48-bucket latency histogram;
-- **jitter as a sum and a count:** the sum of absolute changes between adjacent answered sends, and the number of
-  pairs. The minute also keeps its first and last answered round trip and whether the minute's sends ran
-  unbroken, so hours can add the pair that straddles two minutes;
+- **jitter as a sum and a count:** the sum of absolute changes between answered sends in **adjacent schedule
+  slots** (sends are numbered on the probe's schedule, so slot n and n+1 are adjacent whatever happened to them),
+  and the number of such pairs. The minute also keeps its **first and last slot**: their numbers, outcomes, and
+  round trips if answered. An hour adds the pair across a minute boundary only when the earlier minute's last
+  slot and the later minute's first slot are consecutive numbers and both answered;
 - spikes over the threshold;
 - **loss runs:** the longest run of consecutive timeouts, plus the runs touching the minute's start and end, so
   a burst that spans two minutes is counted as one.
@@ -192,19 +220,28 @@ it's away, or it would hide exactly the outage it's there to record.
   Linux, `Get-NetNeighbor` on Windows), and the interface's subnet.
 - **At home** means the current default gateway matches that address, MAC and subnet. Another network reusing the
   same private addresses won't share the router's MAC.
-- It's rechecked every 60 s and whenever the default route or interface changes. A mismatch stops measuring and
-  reports `away`, with no detail about the other network. If the fingerprint can't be read, the probe reports
-  `unknown` and doesn't measure.
-- **Once at home is established, a target that stops answering is loss.** That includes the home server.
-- A router replacement changes the MAC. Probes then report `away` until a parent confirms the new fingerprint in
-  Settings ("the home router changed"), which updates every probe's settings at its next report.
+- **Verifying needs the MAC; staying at home doesn't.** Home is verified when the probe starts and after any
+  **link or route change**: the interface going down or up, a new interface address or subnet, a new default
+  gateway address, or (where the OS shows it) joining a different Wi-Fi network. Between those, a verified home
+  state stays verified even if the gateway's neighbour entry goes missing or incomplete, which is exactly what
+  happens when the router stops answering. So a router outage is recorded as loss, not as `unknown`.
+- After a link or route change the probe re-verifies. A different MAC means `away`, reported with no detail about
+  the other network. If no MAC can be read (the entry is missing, perhaps because the router is down), the state
+  is `unknown` and the probe doesn't measure until it can verify again; it retries every 10 s.
+- **Once at home is verified, a target that stops answering is loss.** That includes the home server and the
+  gateway.
+- **A replaced router** keeps the home's addresses but changes the MAC. A probe that finds the home gateway
+  address and subnet with a different MAC reports `new_router`, with that MAC, rather than `away`. (A network
+  elsewhere that happens to share the private addresses would look the same, so this needs a parent's eye.)
+  Settings shows "2 devices see a new router" with the MAC; a parent confirms it, and every probe's settings
+  carry the new fingerprint at its next report.
 
 ### Platforms: only what the OS already ships
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Runs as | a `zsh` script under a **LaunchAgent** (the user's own, no admin) | a **PowerShell** script under a per-user **Task Scheduler** task (no admin) | a `bash` script under a **systemd user service** |
-| Pings with | `/sbin/ping` (unprivileged `-i 0.2` confirmed on macOS by the review) | .NET's built-in `Ping` class: one instance per target, since each instance allows one outstanding ping | `ping` (iputils, which allows 0.2 s unprivileged) |
+| Pings with | `/sbin/ping` (unprivileged `-i 0.2` confirmed on macOS by the review) | .NET's built-in `Ping` class. Each instance allows one outstanding ping, so a target sent every 0.2 s with a 2 s timeout needs a **pool of 10**; the spike measures the cost, and the fallback is 1 s on Windows | `ping` (iputils, which allows 0.2 s unprivileged) |
 | Wi-Fi link from | `system_profiler SPAirPortDataType`; `ipconfig getsummary` | `netsh wlan show interfaces` | `iw dev <if> link` |
 | Reports with | `curl` | `Invoke-RestMethod` | `curl` |
 | Visible as | "Home Watch probe" in System Settings → Login Items | "Home Watch probe" in Task Scheduler | `systemctl --user status home-watch-probe` |
@@ -233,9 +270,11 @@ any probe code is written.
   permission for programs that reach LAN addresses. The spike records whether that prompt appears for a script
   under launchd and what it names; the installer tells the user to expect it and to allow it.
 - **Windows:** a task for the current user, "run only when user is logged on" (no stored password, no admin), at
-  logon. The task's default 72-hour stop is removed, "stop on battery" is off, it restarts on failure, and a
-  second instance isn't started if one is running. The window is hidden through the task's own settings, not a
-  wrapper.
+  logon. The task's default 72-hour stop is removed; it may **start** on battery and **keeps running** on
+  battery; it restarts on failure; and a second instance isn't started if one is running. The task itself stays
+  **visible** in Task Scheduler; only the PowerShell window is hidden, by `-WindowStyle Hidden` on the task's own
+  action, not by a wrapper.
+
 - **Linux:** a systemd user service, `Restart=on-failure`. It runs while the user's session manager runs; no
   lingering is enabled.
 
@@ -255,7 +294,9 @@ Security tools flag behaviour, not intent. The probes avoid the patterns they lo
   command to run it. No `curl … | sh`, no `-EncodedCommand`, no `Bypass`.
 - **Windows execution policy.** The installer first reads the effective policy (`Get-ExecutionPolicy -List`). If a
   Group Policy forbids scripts, it stops with that message. Otherwise:
-  - the user runs `Unblock-File` on the downloaded installer after reading it;
+  - the user runs `Unblock-File` on the downloaded installer after reading it, then starts it with
+    `powershell -ExecutionPolicy RemoteSigned -File install.ps1`: a **process-scoped** policy, because Windows'
+    stock policy (`Restricted`) refuses even an unblocked script;
   - the installer writes the probe script itself into `%LOCALAPPDATA%`, so the script carries no download mark;
   - the scheduled task starts it with a **process-scoped** `-ExecutionPolicy RemoteSigned`, so nothing about the
     user's policy changes permanently.
@@ -278,7 +319,7 @@ what to do if a step fails.
    any outstanding code) and the steps for that platform.
 3. On the device, the installer is run with the code. It calls `api/probe/enroll` with the code and the home
    network's fingerprint, and receives a **device id** and **device token**. The token is stored in the user's
-   profile, readable only by that user. Home Watch keeps only its SHA-256 digest.
+   profile, readable only by that user. Home Watch keeps only its SHA-256 digest, with the device's id and kind.
 4. The probe starts and reports within a minute. Settings shows "last heard from" and the access point it's on.
 
 **The kind is fixed by the code**, so a room probe's token can never submit second-monitor evidence.
@@ -302,10 +343,20 @@ first, split into requests that fit the 256 KB limit. Home Watch rejects minutes
 than a minute in the future, and accepts nothing while a restore runs (503; the probe retries).
 
 **Clocks.** Each report carries the probe's send time, and the reply carries Home Watch's receive and send times;
-the next report returns all four with its own receive time. That's NTP's exchange: it gives the clock offset with
-an uncertainty of half the round trip, which on the LAN is a few milliseconds. Home Watch keeps each device's
-offset, flags it on the device's row if it's over 2 s, and marks a sudden jump. Minutes are filed by the probe's
-own clock, corrected by that offset.
+the next report returns all four with the probe's receive time of **that** reply. That's NTP's exchange: it gives
+the clock offset with an uncertainty of half the round trip, which on the LAN is a few milliseconds.
+
+A fresh offset is only right for the clock as it is now. If the device's clock jumped, an offset measured
+afterwards would misplace everything recorded before the jump. So:
+
+- The probe numbers its **clock epochs**: a new epoch starts whenever its wall clock and its monotonic clock
+  disagree by more than 1 s (a jump, a sleep with a clock change). Every minute summary, interval and exchange
+  carries its epoch.
+- An offset applies only to data from **its own epoch**. Data from an epoch with no completed exchange is
+  **uncalibrated**: kept, shown with "clock not checked", and never used for second-monitor matching.
+- Home Watch flags a device's row when its offset is over 2 s, or when it changes epoch.
+
+Minutes are filed by the probe's own clock, corrected by their epoch's offset.
 
 **Over the tailnet, and the gate.** Probes reach Home Watch at its published tailnet address, like the page.
 Phase 1's gate wants a household member's identity for every request and same-origin JSON for writes. The two
@@ -342,12 +393,21 @@ Settings gains a **Home layout** panel (parents):
 
 Stored in two files:
 
-- `live/topology.json`: rooms, access points, device names, kinds and rooms, and the fingerprint. Written like
+- `live/topology.json`: rooms, access points, device names and home rooms, and the fingerprint. Written like
   `settings.json` (temp file and rename, through the store's queue), **backed up** in the snapshot, and reloaded
   after a restore.
-- `live/devices.json`: token digests and revocations. Written the same way, **never** in the snapshot. A restore
-  in place leaves it alone; a restore onto a new machine has none, so every device must re-enroll, and a probe
-  told its token is unknown says so in its own log and on its row.
+- `live/devices.json`: each device's **id, kind, token digest and revocation**. Written the same way, **never** in
+  the snapshot. It's the authority for who may report and as what: the report handler reads the kind from here,
+  never from topology.
+
+**After a restore the two are reconciled**, with `devices.json` winning on identity and revocation:
+
+- **A restore in place** leaves `devices.json` alone.
+  - A device enrolled after the backup has a credential but no topology row. It keeps reporting, and gets a
+    placeholder row ("Restored device", its kind, no room) for a parent to name.
+  - A device removed after the backup comes back in topology but stays revoked, and shows as removed.
+- **A restore onto a new machine** has no `devices.json`. Every device must re-enroll, and a probe told its
+  token is unknown says so in its own log and on its row.
 
 ## The page
 
@@ -379,15 +439,24 @@ Phase 1 kept the page fast on a phone; the Rooms section loads after the interne
   - the internet quorum's **impaired** intervals;
   - its **known** intervals (time it was measuring with a known quorum);
   - its **finalized-through watermark**: everything before it is final (phase 1's 120 s horizon has passed).
-- **Matching** compares numenor's incident's impaired intervals with erebor's, after correcting erebor's clock by
-  the measured offset:
-  - **Seen by both:** erebor's impaired intervals overlap at least half of numenor's impaired time.
-  - **This server only:** erebor was measuring (known) at least 90% of numenor's impaired time, and its impaired
-    intervals overlap less than 10% of it.
-  - **Partly seen:** anything between.
-  - **Unknown:** erebor measured under 90% of it, or the clock uncertainty is over 1 s, or a clock jump falls
-    inside it.
-  - **Pending:** erebor's watermark hasn't passed the incident's end yet.
+    Numenor advances its copy of the watermark only through **contiguous** batches: a missing sequence number
+    holds it back until the batch arrives.
+- **Numenor keeps its own intervals too.** Phase 1's incident record keeps only the impaired duration, so when an
+  internet incident is finalized numenor journals its **impaired intervals** with it. Matching can then run
+  hours later, from the journal alone.
+- **Matching applies to internet incidents only** (the quorum ones the PDF lists). It compares numenor's impaired
+  intervals with erebor's, after correcting erebor's clock by the offset of the epoch those intervals came from.
+  The rules apply in this order:
+  1. **Pending:** erebor's contiguous watermark hasn't passed the incident's end yet.
+  2. **Unknown:** erebor's known intervals cover under 90% of numenor's impaired time; or any of it is
+     uncalibrated; or the offset's uncertainty is over 1 s. **Coverage comes first**: without it, no overlap
+     claim is made either way.
+  3. **Seen by both:** erebor's impaired intervals overlap at least half of numenor's impaired time.
+  4. **This server only:** they overlap less than 10% of it.
+  5. **Partly seen:** anything between.
+
+  A silent second monitor can't leave an incident pending for ever: 24 hours after the incident ends (the
+  acceptance window, after which no evidence for it can arrive), a pending match becomes **Unknown**.
 
   This mirrors phase 1's first-hop rule: no finding without coverage.
 - **The finding is stored** with its evidence (overlap seconds, erebor's known seconds, the clock offset and its
@@ -411,8 +480,10 @@ Following phase 1's layout. Phase 1's snapshot copies a fixed list of top-level 
 the new ones are top-level and added to that list by name:
 
 ```
-raw/probes/<device-id>/YYYY-MM-DD.ndjson   batches as received, each with its batch id and receive time; 30 days
-raw/probes/received.ndjson                 the receive log: batch ids accepted, in order; the replay cursor
+raw/probes/<device-id>/YYYY-MM-DD.ndjson   batches as received, with batch id, receive time and arrival decisions; 30 days
+raw/probes/received.ndjson                 the receive log: batch ids accepted, in order; 30 days
+live/probe-applied.json                    the applied cursor                                  (snapshot)
+live/probe-compaction.json                 probe days closed                                   (snapshot)
 live/probe-minutes/YYYY-MM-DD.ndjson.gz    per device per target per minute; 90 days        (snapshot)
 live/probe-hours/YYYY-MM.ndjson.gz         the same per hour; forever                        (snapshot)
 live/monitor/YYYY-MM-DD.ndjson.gz          the second monitor's intervals and watermarks; 90 days (snapshot)
@@ -421,14 +492,33 @@ live/topology.json                         rooms, access points, devices' names 
 live/devices.json                          token digests, revocations                         (never backed up)
 ```
 
-- **Probe minutes go in the snapshot with the hours**, so a restore loses no recent room history. Phase 1's
-  restore rebuilds its own minutes from raw; probe minutes are rebuilt from `raw/probes/` by **replaying the
-  receive log in order from the snapshot's cursor**, not by the minutes' timestamps, so a batch that arrived late
-  but carries old minutes isn't skipped.
-- **Probe days close later than phase 1's.** Phase 1 builds a day's hours when it closes the day, and doesn't
-  rebuild them for writes that arrive afterwards. Probes can send minutes up to 24 hours late, so a probe day
-  closes at 00:05 **plus 25 hours**, after the last minute it can still accept. Minutes arriving for a closed
-  day are refused (the 24-hour rule already refuses them).
+**Receiving a batch, and recovering from a crash or a restore.** Phase 1 rebuilds its own data from a wall-time
+watermark. Batches from devices can't be: they arrive out of order and late. So received data has its own
+contract:
+
+1. **The commit point.** A batch is accepted by appending it to `raw/probes/<device-id>/` together with its batch
+   id, the receive time, and the **decisions made on arrival**: which minutes or intervals were admitted (the
+   24-hour rule, closed days) and the epoch offset applied. The append and its entry in the receive log are
+   `fsync`ed, and only then is the batch acknowledged. A resent batch whose id is already logged is acknowledged
+   and ignored.
+2. **Applying.** Accepted batches are applied, in receive-log order, through the store's queue, to the derived
+   files (probe minutes, monitor intervals, and the second-monitor findings they settle). The **applied
+   cursor**, the last receive-log entry applied, is written with them. Applying is idempotent: a minute or
+   interval is keyed by device, target and time, and a finding by incident.
+3. **The snapshot** is published under the same queue, so it holds the derived files and the applied cursor as
+   one consistent pair.
+4. **On start and after a restore**, every receive-log entry after the applied cursor is applied again, using
+   the **recorded** decisions, not fresh ones. A batch accepted three days before an older backup was restored is
+   re-applied as it was accepted, even though today's 24-hour rule would refuse it, and even into a day that has
+   since closed: that day's hours are rebuilt.
+
+**Probe days close later than phase 1's**, with their own close state (`live/probe-compaction.json`), since phase
+1's later refold only recompresses files. Probes can send minutes up to 24 hours late, so a probe day closes at
+00:05 **plus 25 hours**, after the last minute it can still accept. Arrivals for a closed day are refused on
+arrival (the 24-hour rule already refuses them); only replay can reopen one, as above.
+
+- **Raw is kept 30 days**, like phase 1's. A backup older than that restores without the batches received since,
+  and that time shows as not measuring.
 - **Size:** probes send minutes, not every ping. Three targets × 1,440 minutes, plus Wi-Fi readings, is a few
   hundred KB per device per day before gzip. The second monitor's intervals are smaller still on a quiet day.
 
@@ -441,7 +531,8 @@ The spike's restore tests cover an older backup restored in place and a restore 
 | GET | `api/rooms` | Readers. Room cards: status, last 15 minutes, devices. |
 | GET | `api/rooms/:id/history?from&to` | Readers. Per-device minutes for a room. |
 | GET (upgrade) | `api/check/ws?room=<id>` | Readers, own origin only (see "Who may run a check"). |
-| GET | `api/checks?from&to` | Readers. |
+| GET | `api/checks?from&to` | Readers. Final results only. |
+| GET | `api/checks/:run-id` | Readers. One result, provisional or final. |
 | GET/PUT | `api/topology` | GET: readers (names and rooms only). PUT: writers. |
 | POST | `api/devices/code` | Writers. Creates a one-time enrollment code of a given kind. |
 | DELETE | `api/devices/:id` | Writers. Revokes a device. |
@@ -475,16 +566,24 @@ the operator wants the Spectrum evidence sooner.
   - the Check my connection verdict table, each void rule, and the provisional verdict replaced by the final one;
   - each room status;
   - the probe's answered, timed-out and missed sends, and jitter and loss runs merged across minutes into hours;
-  - at home, away and unknown, including the home server going silent while the fingerprint still matches (loss,
-    not away);
+  - at home, away, unknown and new router, including the home server going silent while the fingerprint still
+    matches (loss, not away), the gateway's neighbour entry vanishing during a router outage (still loss), and a
+    reconnect that can't read the MAC (unknown until verified);
+  - jitter merged across a minute boundary only between consecutive, answered slots;
+  - the check's run id read back provisional then final, an echo for an unknown or repeated challenge ignored, a
+    run with no echoes, an early close, and a page hidden at the start;
   - matching: seen by both, this server only, partly seen, unknown at 89% and 90% coverage, unknown with a large
-    clock uncertainty, pending before the watermark, and two incidents whose envelopes overlap but whose impaired
-    intervals don't;
+    clock uncertainty or uncalibrated data, pending before the watermark and while a batch is missing, pending
+    turning unknown after 24 h, and two incidents whose envelopes overlap but whose impaired intervals don't;
+  - a crash after a batch is logged but before it's applied (re-applied on start), and a restore of an older
+    backup that re-applies a batch today's 24-hour rule would refuse;
   - a resent batch stored once, minutes outside the 24 h window refused, a revoked token refused at once, a room
     probe's token refused for monitor evidence;
   - a cross-origin WebSocket upgrade refused, a probe route refusing a browser-style request;
-  - an older backup restored in place (credentials unchanged, revoked devices stay revoked), and a clean-machine
-    restore (devices must re-enroll, room history intact).
+  - an older backup restored in place (credentials unchanged, revoked devices stay revoked, a device enrolled
+    since the backup gets a placeholder row and keeps reporting), and a clean-machine restore (devices must
+    re-enroll, room history intact).
+
 - **On real devices:**
   - Run Check my connection next to the access point, then two rooms away. The second shows more spikes and the
     page says "your connection to the house".
@@ -542,3 +641,18 @@ the operator wants the Spectrum evidence sooner.
 | Platform claims needed capability checks and a send schedule | Fixed deadlines, one outstanding per target, missed versus timed out. Windows may lose all Wi-Fi fields without location permission. The macOS check runs under the LaunchAgent. Channels are a hint only when unambiguous. |
 | Installer behaviour: session scope, Windows task settings, execution policy, protection prompts | "While the user is logged in", for all three. Windows task settings spelled out. Effective policy read first, process-scoped RemoteSigned, no persistent change. Local Network prompts and the browser download path are tested. |
 | Slice order | The spike settles path eligibility, routes and schedulers first. Topology with stable ids comes before saved checks. Second-monitor matching gets its own slice after ingest. |
+
+**Codex round 2** asked for changes. It found the slice order resolved and the other round-1 findings partly
+resolved. What changed:
+
+| Finding | Change |
+|---|---|
+| Receive-log replay had no recovery contract | A batch commits with its arrival decisions, then is acknowledged. It's applied through the queue with an applied cursor that's published with the derived files. Start-up and restore re-apply from the cursor using the recorded decisions, reopening closed days if needed. |
+| Restored topology could orphan valid credentials | `devices.json` holds id, kind, digest and revocation, and is the authority. After an in-place restore, devices enrolled since the backup get placeholder rows; devices removed since stay revoked. |
+| Second-monitor findings could finalize on wrong evidence | Clock epochs, with offsets applied per epoch and uncalibrated data excluded. The watermark advances only through contiguous batches. Pending becomes unknown after 24 h. Numenor journals its impaired intervals at finalization. Coverage is checked before overlap. Internet incidents only. |
+| A gateway outage could empty the neighbour cache and suppress the outage | The MAC is needed to verify, not to stay verified. Only a link or route change forces re-verification. A replaced router is reported as `new_router` for a parent to confirm. |
+| Local mode had no path-eligibility branch; 5 s polling can miss changes | In every mode the caller must match a tailnet peer, or the check is unavailable. The guarantee is narrowed to the path at each poll. |
+| The check had no result lifecycle; validity gaps | A run id, saved provisional, read back by the page, finalized after the horizon. One echo per challenge, visible at the start, an established stream, a full run, and at least half answered. The HTTP fallback is left unspecified until the spike chooses it. |
+| Jitter couldn't merge exactly across minutes | Slots are numbered; a minute keeps its first and last slot; a boundary pair needs consecutive answered slots. Probe days have their own close state. |
+| Windows sampling and launch | A pool of 10 `Ping` instances per 0.2 s target, or 1 s. The installer runs with process-scoped `RemoteSigned`. The task stays visible, with the window hidden on its action, and it starts and continues on battery. |
+| Nits | Origin compared as `new URL(APP_PUBLIC_URL).origin`. Each void reason has its own message. |
