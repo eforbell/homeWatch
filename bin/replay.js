@@ -86,7 +86,7 @@ function replay({ internet = [], gateway = null, firstHop = null, intervalS = 1,
   let end = -Infinity;
   const add = (log, target) => {
     const parsed = parseLog(log.text, { target, intervalS, settings: merged });
-    records.push(...parsed.records);
+    for (const rec of parsed.records) records.push(rec); // a multi-day log holds more records than a spread allows
     if (parsed.end != null) end = Math.max(end, parsed.end);
   };
   internet.forEach((log) => add(log, log.target));
@@ -130,7 +130,7 @@ function main(argv) {
   const internetIncidents = result.incidents.filter((i) => i.type === 'internet');
   console.log(`${internetIncidents.length} internet incident(s)${result.incidents.length > internetIncidents.length ? `, ${result.incidents.length - internetIncidents.length} other` : ''}${opts.internet.length < 2 ? ' (single target: replay mode)' : ''}`);
   for (const inc of result.incidents) {
-    const bursts = inc.lateBursts?.length ? `  late burst: ${inc.lateBursts.map((b) => `${b.count} replies up to ${Math.round(b.maxRttMs / 1000)} s`).join('; ')}` : '';
+    const bursts = inc.lateBursts?.length ? `  late burst: ${inc.lateBursts.map((b) => `${b.target}: ${b.count} replies up to ${Math.round(b.maxRttMs / 1000)} s`).join('; ')}` : '';
     console.log(`  ${fmt(inc.start)}  ${inc.spanS.toFixed(1).padStart(6)} s  ${inc.verdict}${inc.impairedS != null ? `  impaired ${inc.impairedS.toFixed(1)} s` : ''}${bursts}`);
   }
 }
