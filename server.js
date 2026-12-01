@@ -236,7 +236,11 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     const roomPath = ROOM_HISTORY_PATH.exec(pathname);
     if (probes && probes.roomHistory && reading && roomPath) {
       if (state.restoring) return sendJson(res, 200, { ready: false, restoring: true });
-      const body = probes.roomHistory({ id: roomPath[1], from: num('from'), to: num('to') });
+      let body;
+      try { body = probes.roomHistory({ id: roomPath[1], from: num('from'), to: num('to') }); } catch (error) {
+        console.warn(`[home-watch] a room's history failed: ${error.message}`);
+        return sendJson(res, 500, { error: "Couldn't read this room's history." });
+      }
       return body ? sendJson(res, 200, { ready: true, ...body }) : sendJson(res, 404, { error: 'No such room.', code: 'no_room' });
     }
     if (api && pathname === '/api/history' && reading) {
@@ -574,7 +578,8 @@ async function main() {
   }
   // The Rooms section's cached view (built below), dropped when the layout changes so a rename shows at once.
   let roomsCache = { at: 0, view: null };
-  const roomsChanged = () => { roomsCache = { at: 0, view: null }; };
+  const historyCache = new Map(); // a room's history per span (see roomHistoryFor)
+  const roomsChanged = () => { roomsCache = { at: 0, view: null }; historyCache.clear(); };
   const writes = {
     notes: (query) => notes.list(query),
     addNote: async (body, { by }) => {
@@ -663,17 +668,19 @@ async function main() {
   };
   // A room's detail strips. The page asks for the house strip's own span, so the axes match; the answer is kept
   // 30 s per span. Bins are a minute for an hour's view, five minutes for a day's.
-  const historyCache = new Map();
   const roomHistoryFor = ({ id, from, to }) => {
     const at = Date.now() / 1000;
-    if (!Number.isFinite(to) || to > at + 60) to = at;
+    const layout = topology.describe({ full: true });
+    if (!layout.rooms.some((r) => r.id === id)) return null;
+    // Within the probe data kept (a day's backlog plus phase 2's 30 days of minutes), and never in the future.
+    if (!Number.isFinite(to) || to > at + 60 || to < at - 30 * 86400) to = at;
     const span = Number.isFinite(from) && from < to ? Math.min(Math.max(to - from, 600), 48 * 3600) : 24 * 3600;
     from = to - span;
     const key = `${id}|${Math.round(from)}|${Math.round(to)}`;
     const hit = historyCache.get(key);
     if (hit && at - hit.at < 30) return hit.view;
     const { intervalsS, spikeMs } = probeSettings();
-    const view = roomHistory({ layout: topology.describe({ full: true }), roomId: id, from, to, binS: span <= 2 * 3600 ? 60 : 300,
+    const view = roomHistory({ layout, roomId: id, from, to, binS: span <= 2 * 3600 ? 60 : 300,
       minutes: ingest.minutes({ from, to }), readings: ingest.readings({ from: from - 600, to: to + 600 }), intervalsS, spikeMs });
     for (const [k, v] of historyCache) if (at - v.at >= 30) historyCache.delete(k);
     if (historyCache.size < 50) historyCache.set(key, { at, view });
