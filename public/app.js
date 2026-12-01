@@ -885,14 +885,15 @@
     return node;
   }
 
+  // Rooms with something to show come first, as cards; rooms with no probe at all (none here, none living here)
+  // share one line at the end.
+  const bare = (room) => Boolean(room.id && room.status === 'empty' && !(room.elsewhere || []).length && !room.homed);
   function renderRooms(body) {
     const card = $('rooms-card');
     if (!body.ready || !body.rooms.length) { card.classList.add('hidden'); return; }
     card.classList.remove('hidden');
     // Rebuilding the cards would drop keyboard focus from a History button: put it back on the same room's.
     const focused = document.activeElement?.classList?.contains('room-more') ? document.activeElement.dataset.room : null;
-    // Rooms with something to show come first, as cards; rooms with no probe at all share one line at the end.
-    const bare = (room) => room.status === 'empty' && !(room.elsewhere || []).length && !room.homed && room.id;
     const shown = body.rooms.filter((room) => !bare(room));
     const empty = body.rooms.filter(bare);
     $('rooms').replaceChildren(...shown.map((room) => {
@@ -1080,8 +1081,8 @@
   async function refreshRooms() {
     try {
       lastRooms = await getJson('api/rooms');
-      // The open room was deleted: close it rather than keep asking for it.
-      if (openRoom && lastRooms.ready && !lastRooms.rooms.some((r) => r.id === openRoom)) { openRoom = null; historyNode = null; }
+      // The open room was deleted, or has no card any more: close it rather than keep asking for it.
+      if (openRoom && lastRooms.ready && !lastRooms.rooms.some((r) => r.id === openRoom && !bare(r))) { openRoom = null; historyNode = null; }
       renderRooms(lastRooms);
     } catch (error) {
       console.warn('Home Watch: refreshing the rooms failed; the next pass will try again.', error);
