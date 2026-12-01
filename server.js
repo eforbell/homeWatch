@@ -235,6 +235,15 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     if (api && reading && pathname === '/api/heatmap') return sendJson(res, 200, api.heatmap({ days: num('days') }));
     if (api && reading && pathname === '/api/incidents') return sendJson(res, 200, api.incidents({ days: num('days') }));
     if (reading && pathname === '/sovereign-fonts.css') return sendText(res, 200, 'text/css; charset=utf-8', fontsCss());
+    // The probes' scripts and installers (docs/plan-phase-2.md, "Install by download, then run"): plain text, the
+    // same files as the repo's probes/ folder, for anyone who can read Home Watch.
+    const probeFile = PROBE_FILE.exec(pathname);
+    if (reading && probeFile) {
+      const body = fs.readFileSync(path.join(__dirname, 'probes', probeFile[1], probeFile[2]));
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache', 'content-length': body.length,
+        'x-content-type-options': 'nosniff', 'content-disposition': `inline; filename="${probeFile[2]}"` });
+      return res.end(body);
+    }
     if (reading && !pathname.startsWith('/api/')) {
       const file = staticFile(pathname);
       if (file) return sendFile(res, file);
@@ -293,6 +302,7 @@ function acquireLock(lockPath, pid = process.pid) {
 
 const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
 const PROBE_PATH = /^\/api\/probe\/(enroll|report)$/;
+const PROBE_FILE = /^\/probe\/(macos)\/(install\.sh|uninstall\.sh|home-watch-probe|ledger\.awk)$/;
 const PROBE_BODY_LIMIT = 256 * 1024;
 
 // The machine routes: a probe (or the second monitor) enrolling with a one-time code, and reporting with its device

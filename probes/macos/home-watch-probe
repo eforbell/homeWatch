@@ -1,0 +1,324 @@
+#!/bin/zsh
+# Home Watch probe for macOS (docs/plan-phase-2.md, "Tier 2: background probes" and "Spike results: macOS").
+#
+# Measures this Mac's connection to the house and reports it to Home Watch once a minute. It only reads and pings:
+# no admin rights, no listening port, no code fetched at run time (Home Watch's replies are settings, as data).
+# It runs under the user's own LaunchAgent, installed by install.sh, and keeps everything in
+#   ~/Library/Application Support/HomeWatchProbe
+#
+# What it does, every second:
+#   - watches the clock: kern.boottime moves only when the wall clock is stepped; a step stops the ping runs (their
+#     unfinished minutes are dropped: not measuring) and starts a new clock epoch;
+#   - watches the network: a link change on the measured interface, or a change in its address or router, stops
+#     measuring until home is verified again (the old ARP entry for the router seen gone, then a fresh one that
+#     matches the home's fingerprint);
+#   - while at home, keeps one ping run per target going, each through ledger.awk, which writes finished minutes.
+# Every minute it reads the Wi-Fi link and sends the finished minutes (oldest first, up to 24 hours of backlog).
+#
+# Only tools macOS ships: zsh, ping, arp, ipconfig, ifconfig, route, networksetup, system_profiler, sysctl, awk,
+# curl, plutil.
+
+emulate -R zsh
+setopt no_unset pipe_fail
+zmodload zsh/datetime || exit 1
+
+readonly VERSION='0.1.0'
+readonly DIR="${HOME_WATCH_PROBE_DIR:-$HOME/Library/Application Support/HomeWatchProbe}"
+readonly HERE="${0:A:h}"
+readonly RUN="$DIR/run"          # this process's working files
+readonly SPOOL="$DIR/spool"      # finished minutes, per ping run
+readonly OUTBOX="$DIR/outbox"    # batches waiting for Home Watch's acknowledgement
+readonly LOG="$DIR/probe.log"
+
+log() {
+  print -r -- "$(TZ=UTC0 strftime '%Y-%m-%dT%H:%M:%SZ' $EPOCHSECONDS) $*" >> "$LOG"
+  # Keep the log small: the last 2,000 lines.
+  if (( $(wc -l < "$LOG") > 4000 )); then tail -n 2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
+}
+
+die() { log "stopping: $*"; exit 1; }
+
+[[ -r "$DIR/probe.conf" && -r "$DIR/token" && -r "$DIR/settings.json" ]] || die "not installed (run install.sh)"
+source "$DIR/probe.conf"   # URL=... (Home Watch's address), written by install.sh
+TOKEN="$(< "$DIR/token")"
+mkdir -p "$RUN" "$SPOOL" "$OUTBOX"
+chmod 700 "$DIR"
+
+# --- settings (from Home Watch, as data) ------------------------------------------------------------------------
+
+setting() { plutil -extract "$1" raw -o - "$DIR/settings.json" 2>/dev/null; }
+load_settings() {
+  HOME_SERVER="$(setting targets.homeServer)"
+  INTERNET="$(setting targets.internet)"
+  I_HOME="$(setting intervalsS.homeServer)"; I_GW="$(setting intervalsS.lanGateway)"; I_NET="$(setting intervalsS.internet)"
+  REPORT_S="$(setting reportS)"; TIMEOUT_MS=$(( $(setting timeoutS) * 1000 )); SPIKE_MS="$(setting spikeMs)"
+  FP_ROUTER="$(setting fingerprint.router)"; FP_MAC="$(setting fingerprint.mac)"; FP_SUBNET="$(setting fingerprint.subnet)"
+}
+load_settings
+
+# --- state that outlives a restart: the clock epoch and the batch sequence --------------------------------------
+
+counter() { local f="$DIR/$1"; local n=0; [[ -r $f ]] && n=$(< $f); print -r -- $(( n + ${2:-0} )); }
+bump() { local n; n=$(counter $1 1); print -r -- $n > "$DIR/$1.tmp" && mv "$DIR/$1.tmp" "$DIR/$1"; print -r -- $n; }
+EPOCH=$(bump epoch)        # every start is a new clock epoch (calibrated by the first exchange)
+
+# --- the network ------------------------------------------------------------------------------------------------
+
+# The interface to measure: Wi-Fi if it's up with an address, else the first active wired interface.
+pick_interface() {
+  local wifi
+  wifi=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi/{getline; print $2; exit}')
+  if [[ -n $wifi ]] && ipconfig getifaddr "$wifi" >/dev/null 2>&1; then LINK=wifi; IFACE=$wifi; return 0; fi
+  local port dev
+  for dev in $(networksetup -listallhardwareports | awk '/^Device:/{print $2}'); do
+    [[ $dev == "$wifi" ]] && continue
+    if ipconfig getifaddr "$dev" >/dev/null 2>&1; then LINK=wired; IFACE=$dev; return 0; fi
+  done
+  return 1
+}
+
+# "a.b.c.d" + "255.255.255.0" -> "a.b.c.0/24"
+network_of() {
+  local -a a m; a=(${(s:.:)1}); m=(${(s:.:)2})
+  local bits=0 o i
+  for o in $m; do for (( i = 7; i >= 0; i-- )); do (( (o >> i) & 1 )) && (( bits += 1 )); done; done
+  print -r -- "$(( a[1] & m[1] )).$(( a[2] & m[2] )).$(( a[3] & m[3] )).$(( a[4] & m[4] ))/$bits"
+}
+
+# The interface's address, mask, router and index, as one comparable line (empty when it has no address).
+iface_state() {
+  local addr mask router index
+  addr=$(ipconfig getifaddr "$IFACE" 2>/dev/null) || return 0
+  mask=$(ipconfig getoption "$IFACE" subnet_mask 2>/dev/null)
+  router=$(ipconfig getoption "$IFACE" router 2>/dev/null)
+  print -r -- "$addr $mask $router"
+}
+
+# The router's MAC on the interface from the ARP table, normalized ("2:0:5e:..." -> "02:00:5e:..."), or empty.
+router_mac() {
+  arp -n -a -i "$IFACE" 2>/dev/null | awk -v r="($1)" '$2 == r && $4 ~ /:/ { n = split($4, p, ":"); out = "";
+    for (i = 1; i <= n; i++) out = out (i > 1 ? ":" : "") (length(p[i]) == 1 ? "0" p[i] : p[i]); print tolower(out); exit }'
+}
+
+boottime() { sysctl -n kern.boottime | awk -F'[ ,]+' '{ for (i = 1; i <= NF; i++) { if ($i == "sec") s = $(i + 2); if ($i == "usec") u = $(i + 2) } printf "%.6f\n", s + u / 1000000 }'; }
+
+vpn_up() { [[ "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" == utun* ]]; }
+
+# The Wi-Fi link, as JSON (signal, noise, channel, band, width, rate, PHY; the network name and access point ID
+# are redacted by macOS).
+wifi_json() {
+  if [[ $LINK != wifi ]]; then print -r -- "{\"t\":$EPOCHSECONDS,\"link\":\"wired\"}"; return; fi
+  system_profiler SPAirPortDataType 2>/dev/null | awk -v t=$EPOCHSECONDS '
+    /Current Network Information:/ { cur = 1; next }
+    cur && /Other Local Wi-Fi Networks:/ { exit }
+    cur && /PHY Mode:/ { sub(/.*PHY Mode: */, ""); phy = $0 }
+    cur && /Channel:/ && ch == "" { line = $0; sub(/.*Channel: */, "", line); split(line, c, /[ (,]+/); ch = c[1]
+      band = (line ~ /2GHz|2\.4GHz/) ? "2.4" : (line ~ /6GHz/) ? "6" : (line ~ /5GHz/) ? "5" : ""
+      if (match(line, /[0-9]+MHz/)) w = substr(line, RSTART, RLENGTH - 3) }
+    cur && /Signal \/ Noise:/ { line = $0; sub(/.*Noise: */, "", line); split(line, s, /[^-0-9]+/); rssi = s[1]; noise = s[2] }
+    cur && /Transmit Rate:/ { line = $0; sub(/.*Rate: */, "", line); rate = line + 0 }
+    END {
+      printf "{\"t\":%d,\"link\":\"wifi\"", t
+      if (ch != "") printf ",\"channel\":%d", ch
+      if (band != "") printf ",\"band\":\"%s\"", band
+      if (w != "") printf ",\"widthMhz\":%d", w
+      if (rssi != "") printf ",\"rssiDbm\":%d", rssi
+      if (noise != "") printf ",\"noiseDbm\":%d", noise
+      if (rate != "") printf ",\"txRateMbps\":%d", rate
+      if (phy != "") printf ",\"phy\":\"%s\"", phy
+      print "}"
+    }'
+}
+
+# --- the ping runs ----------------------------------------------------------------------------------------------
+
+typeset -a PIDS
+RUN_ID=0
+
+start_runs() {
+  stop_runs
+  (( RUN_ID++ ))
+  local boot day dir gw
+  boot=$(boottime); day=$(( EPOCHSECONDS / 86400 * 86400 ))
+  dir="$SPOOL/$EPOCH-$RUN_ID"; mkdir -p "$dir"
+  gw=$(ipconfig getoption "$IFACE" router)
+  run_one() { # target label, address, interval
+    ( TZ=UTC0 /sbin/ping -b "$IFACE" --apple-print-request --apple-time -i "$3" -W "$TIMEOUT_MS" "$2" 2>/dev/null \
+      | awk -v target="$1" -v interval="$3" -v boot="$boot" -v epoch="$EPOCH" -v day="$day" -v timeoutMs="$TIMEOUT_MS" \
+            -v spikeMs="$SPIKE_MS" -f "$HERE/ledger.awk" >> "$dir/$1.ndjson" ) &
+    PIDS+=($!)
+  }
+  [[ -n $HOME_SERVER ]] && run_one home-server "$HOME_SERVER" "$I_HOME"
+  [[ -n $gw ]] && run_one lan-gateway "$gw" "$I_GW"
+  [[ -n $INTERNET ]] && run_one internet "$INTERNET" "$I_NET"
+  RUN_BOOT=$boot
+  log "measuring on $IFACE ($LINK), epoch $EPOCH run $RUN_ID"
+}
+
+# Stops the runs: whatever minute each was in is never written (not measuring).
+stop_runs() {
+  local pid
+  for pid in $PIDS; do pkill -TERM -P $pid 2>/dev/null; kill -TERM $pid 2>/dev/null; done
+  PIDS=()
+}
+
+# --- home: verified, away, unknown, new_router ------------------------------------------------------------------
+
+STATE=unknown
+SEEN_GONE=1      # at start, the table is whatever it is: one fresh lookup is enough
+VERIFIED_IFACE=""
+
+verify_home() {
+  pick_interface || { STATE=unknown; return; }
+  local st router mask addr net mac
+  st=$(iface_state); [[ -z $st ]] && { STATE=unknown; return; }
+  addr=${st%% *}; mask=${${st#* }%% *}; router=${st##* }
+  net=$(network_of "$addr" "$mask")
+  if [[ $router != "$FP_ROUTER" || $net != "$FP_SUBNET" ]]; then STATE=away; VERIFIED_STATE=$st; return; fi
+  if (( ! SEEN_GONE )); then
+    # After a change, the old entry must be seen gone (or different) before a lookup counts as fresh.
+    mac=$(router_mac "$router")
+    if [[ -z $mac || $mac != "$FP_MAC" ]]; then SEEN_GONE=1; else STATE=unknown; return; fi
+  fi
+  /sbin/ping -b "$IFACE" -c 1 -t 2 "$router" >/dev/null 2>&1
+  mac=$(router_mac "$router")
+  if [[ -z $mac ]]; then STATE=unknown; return; fi
+  if [[ $mac == "$FP_MAC" ]]; then STATE=home; else STATE=new_router; NEW_MAC=$mac; fi
+  VERIFIED_STATE=$st; VERIFIED_IFACE=$IFACE
+  IFINDEX=$(ifconfig -v "$IFACE" 2>/dev/null | awk '/ index /{for (i = 1; i <= NF; i++) if ($i == "index") print $(i + 1); exit}')
+}
+
+# Network events, from route -n monitor: "link <if#>" or "route".
+NET_EVENTS="$RUN/net-events"; : > "$NET_EVENTS"; NET_OFFSET=0
+( route -n monitor 2>/dev/null | awk '
+    /^RTM_IFINFO/ { if (match($0, /if# [0-9]+/)) { print "link", substr($0, RSTART + 4, RLENGTH - 4); fflush() } next }
+    /^RTM_(NEWADDR|DELADDR|ADD|DELETE|CHANGE)/ { print "route"; fflush() }' >> "$NET_EVENTS" ) &
+MONITOR=$!
+
+# True when something happened to the measured interface since the last look.
+network_changed() {
+  local size changed=1 kind index
+  size=$(stat -f %z "$NET_EVENTS")
+  (( size > NET_OFFSET )) || return 1
+  while read -r kind index; do
+    if [[ $kind == link && $index == "$IFINDEX" ]]; then changed=0; fi
+    if [[ $kind == route && "$(iface_state)" != "$VERIFIED_STATE" ]]; then changed=0; fi
+  done < <(tail -c +$(( NET_OFFSET + 1 )) "$NET_EVENTS")
+  NET_OFFSET=$size
+  (( size > 1000000 )) && { : > "$NET_EVENTS"; NET_OFFSET=0; }
+  return $changed
+}
+
+# --- reporting --------------------------------------------------------------------------------------------------
+
+OS="macOS $(sw_vers -productVersion)"
+CLOCK_JSON=null                  # the previous exchange, sent with the next report
+CAL_EPOCH=""                     # the epoch CLOCK_JSON was measured in (a new epoch's minutes wait for it)
+LAST_WIFI=null
+typeset -A SENT                  # spool file -> bytes already put in a batch
+
+# Moves finished minutes from the spool into a new outbox batch (with the next sequence number).
+make_batch() {
+  local f size from lines="" n=0 chunk
+  for f in "$SPOOL"/*/*.ndjson(N); do
+    # This epoch's minutes wait until an exchange inside it is ready to go with them (Home Watch can't place them
+    # on its clock otherwise). Earlier epochs' minutes go as they are.
+    [[ ${f#$SPOOL/} == "$EPOCH-"* && $CAL_EPOCH != "$EPOCH" ]] && continue
+    size=$(stat -f %z "$f"); from=${SENT[$f]:-$(counter "sent-${${f#$SPOOL/}//\//_}")}
+    (( size > from )) || continue
+    # Whole lines only.
+    chunk=$(tail -c +$(( from + 1 )) "$f" | awk 'BEGIN{ORS=""} { if (n++) print ","; print }')
+    local used=$(tail -c +$(( from + 1 )) "$f" | awk '{ b += length($0) + 1 } END { print b + 0 }')
+    [[ -n $chunk ]] && { lines="${lines:+$lines,}$chunk"; (( n++ )); }
+    SENT[$f]=$(( from + used ))
+  done
+  local seq; seq=$(bump seq)
+  local vpn=false; vpn_up && vpn=true
+  local extra=""
+  [[ $STATE == new_router ]] && extra=",\"newRouter\":{\"mac\":\"$NEW_MAC\"}"
+  print -r -- "{\"v\":1,\"seq\":$seq,\"state\":\"$STATE\",\"version\":\"$VERSION\",\"os\":\"$OS\",\"vpn\":$vpn,\"epoch\":$EPOCH,\"wifi\":$LAST_WIFI,\"minutes\":[${lines}]$extra" > "$OUTBOX/$seq.part"
+  mv "$OUTBOX/$seq.part" "$OUTBOX/$seq.json"
+  # Remember how far each spool file went into batches; drop spool files from finished runs once fully batched.
+  for f in ${(k)SENT}; do
+    print -r -- ${SENT[$f]} > "$DIR/sent-${${f#$SPOOL/}//\//_}"
+  done
+  for d in "$SPOOL"/*(N/); do
+    [[ $d == "$SPOOL/$EPOCH-$RUN_ID" ]] && continue
+    local done=1
+    for f in "$d"/*.ndjson(N); do (( ${SENT[$f]:-0} >= $(stat -f %z "$f") )) || done=0; done
+    if (( done )); then for f in "$d"/*.ndjson(N); do unset "SENT[$f]"; rm -f "$DIR/sent-${${f#$SPOOL/}//\//_}"; done; rm -rf "$d"; fi
+  done
+}
+
+# Sends outbox batches oldest first, each closed with the clock exchange; stops at the first failure.
+EXPIRED='[]'
+send_batches() {
+  local f seq body t0 t3 reply code oldest
+  for f in $(ls "$OUTBOX" | grep '\.json$' | sort -n); do
+    seq=${f%.json}
+    # Older than a day: Home Watch would refuse its minutes anyway. Dropped, and said so.
+    if (( EPOCHSECONDS - $(stat -f %m "$OUTBOX/$f") > 86000 )); then
+      EXPIRED="[{\"fromSeq\":$seq,\"toSeq\":$seq}]"; rm -f "$OUTBOX/$f"; log "batch $seq expired unsent"; continue
+    fi
+    local boot0; boot0=$(boottime)
+    t0=$EPOCHREALTIME
+    body="$(< "$OUTBOX/$f"),\"clock\":$CLOCK_JSON,\"expired\":$EXPIRED}"
+    reply=$(print -r -- "$body" | curl -sS --max-time 20 -w '\n%{http_code}' -H 'content-type: application/json' \
+      -H "authorization: Bearer $TOKEN" --data-binary @- "$URL/api/probe/report" 2>>"$LOG")
+    t3=$EPOCHREALTIME
+    code=${reply##*$'\n'}; reply=${reply%$'\n'*}
+    case $code in
+      200)
+        rm -f "$OUTBOX/$f"; EXPIRED='[]'
+        local t1 t2
+        t1=$(print -r -- "$reply" | plutil -extract clock.t1 raw -o - - 2>/dev/null)
+        t2=$(print -r -- "$reply" | plutil -extract clock.t2 raw -o - - 2>/dev/null)
+        # An exchange the clock stepped during says nothing about the offset.
+        if [[ "$(boottime)" != "$boot0" ]]; then CLOCK_JSON=null; t1=""; fi
+        [[ -n $t1 && -n $t2 ]] && { CLOCK_JSON="{\"t0\":$t0,\"t1\":$t1,\"t2\":$t2,\"t3\":$t3,\"epoch0\":$EPOCH,\"epoch3\":$EPOCH}"; CAL_EPOCH=$EPOCH; }
+        print -r -- "$reply" | plutil -extract settings json -o "$DIR/settings.json.tmp" - 2>/dev/null \
+          && mv "$DIR/settings.json.tmp" "$DIR/settings.json" && load_settings
+        ;;
+      401) log "Home Watch doesn't know this device any more (removed?); enroll it again"; NOT_ENROLLED=1; return 1 ;;
+      400|403|409) log "batch $seq refused ($code): $reply"; mv "$OUTBOX/$f" "$OUTBOX/$seq.rejected"; ;;
+      *) log "report failed (HTTP $code); will retry"; return 1 ;;
+    esac
+  done
+}
+
+# --- the loop ---------------------------------------------------------------------------------------------------
+
+cleanup() { stop_runs; kill $MONITOR 2>/dev/null; pkill -P $MONITOR 2>/dev/null; log "stopped"; exit 0; }
+trap cleanup TERM INT
+
+log "starting $VERSION, epoch $EPOCH"
+verify_home
+NEXT_REPORT=$(( EPOCHSECONDS + 5 )); NEXT_WIFI=0; NEXT_STATE_CHECK=$(( EPOCHSECONDS + 30 )); NOT_ENROLLED=0
+LAST_STATE=""
+
+while true; do
+  # A clock step: the runs stop (unfinished minutes dropped) and a new epoch begins.
+  if (( ${#PIDS} )) && [[ "$(boottime)" != "$RUN_BOOT" ]]; then
+    stop_runs; EPOCH=$(bump epoch); CLOCK_JSON=null; CAL_EPOCH=""; log "clock stepped; epoch $EPOCH"
+  fi
+  # A network change on the measured interface: stop, and verify home again (old ARP entry gone, then fresh).
+  if [[ $STATE == home ]] && network_changed; then
+    stop_runs; STATE=unknown; SEEN_GONE=0; log "network changed on $IFACE; verifying home"
+  fi
+  if (( EPOCHSECONDS >= NEXT_STATE_CHECK )); then
+    NEXT_STATE_CHECK=$(( EPOCHSECONDS + 30 ))
+    if [[ $STATE == home && "$(iface_state)" != "$VERIFIED_STATE" ]]; then stop_runs; STATE=unknown; SEEN_GONE=0; log "address or router changed; verifying home"; fi
+  fi
+  if [[ $STATE != home ]]; then
+    verify_home
+    [[ $STATE != home ]] && sleep 9   # retry every ~10 s while away or unknown
+  fi
+  [[ $STATE != "$LAST_STATE" ]] && { log "state: $STATE"; LAST_STATE=$STATE; }
+  if [[ $STATE == home && ${#PIDS} -eq 0 ]]; then start_runs; fi
+  if (( EPOCHSECONDS >= NEXT_WIFI )); then LAST_WIFI=$(wifi_json); NEXT_WIFI=$(( EPOCHSECONDS + 60 )); fi
+  if (( EPOCHSECONDS >= NEXT_REPORT )); then
+    make_batch
+    if (( NOT_ENROLLED )); then NEXT_REPORT=$(( EPOCHSECONDS + 600 )); else send_batches; NEXT_REPORT=$(( EPOCHSECONDS + ${REPORT_S:-60} )); fi
+  fi
+  sleep 1
+done
