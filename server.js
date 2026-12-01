@@ -21,6 +21,7 @@ const crypto = require('crypto');
 const { createNotes } = require('./lib/notes');
 const { ReportError, createReports } = require('./lib/report');
 const { createSettings } = require('./lib/settings');
+const { createTopology } = require('./lib/topology');
 const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
 const { createPingProbe } = require('./lib/ping-probe');
@@ -169,8 +170,10 @@ function localWriteAllowed(req, env = process.env) {
 }
 
 // api (lib/api.js): status() and history({ from, to }) for the page. suite (lib/suite-identity.js): who may ask;
-// every request passes its gate first (local mode lets everything through). writes: notes and settings
-// ({ notes(query), addNote(body, who), removeNote(id, who), settings(), updateSettings(body, who) }).
+// every request passes its gate first (local mode lets everything through). writes: notes, settings and the home's
+// layout ({ notes(query), addNote(body, who), removeNote(id, who), settings(), updateSettings(body, who),
+// topology({ full }), updateTopology(body, who), setFingerprint(body, who), deviceCode(body, who),
+// removeDevice(id, who) }).
 function createServer({ probe, state = {}, api = null, suite = null, writes = null, reports = null }) {
   return http.createServer((req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
@@ -196,6 +199,10 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       return sendJson(res, 200, { notes: writes.notes({ from: num('from'), to: num('to') }) });
     }
     if (writes && reading && pathname === '/api/settings') return sendJson(res, 200, writes.settings());
+    // Everyone sees rooms and device names; a parent also sees radio ids, channels and the home's fingerprint.
+    if (writes && writes.topology && reading && pathname === '/api/topology') {
+      return sendJson(res, 200, writes.topology({ full: who.local ? localWriteAllowed(req) : who.role === 'parent' }));
+    }
     if (reports && req.method === 'GET' && (pathname === '/api/report.csv' || pathname === '/api/report.pdf')) {
       (pathname.endsWith('.pdf') ? reports.pdf(res, searchParams) : reports.csv(res, searchParams)).catch((error) => {
         if (res.headersSent) { res.destroy(); return; }
@@ -281,6 +288,7 @@ function acquireLock(lockPath, pid = process.pid) {
 }
 
 const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
+const DEVICE_PATH = /^\/api\/devices\/([0-9a-f]{12})$/;
 
 async function handleWrite(req, res, pathname, who, writes) {
   const by = who.local ? 'admin' : (who.name || who.login || null);
@@ -297,6 +305,23 @@ async function handleWrite(req, res, pathname, who, writes) {
     if (pathname === '/api/settings' && req.method === 'PUT') {
       const result = await writes.updateSettings(await readJson(req), { by });
       return sendJson(res, result.error ? 400 : 200, result);
+    }
+    if (writes.topology && pathname === '/api/topology' && req.method === 'PUT') {
+      const result = await writes.updateTopology(await readJson(req, 64 * 1024), { by });
+      return sendJson(res, result.code === 'stale' ? 409 : result.error ? 400 : 200, result);
+    }
+    if (writes.topology && pathname === '/api/topology/fingerprint' && req.method === 'PUT') {
+      const result = await writes.setFingerprint(await readJson(req), { by });
+      return sendJson(res, result.code === 'stale' ? 409 : result.error ? 400 : 200, result);
+    }
+    if (writes.topology && pathname === '/api/devices/code' && req.method === 'POST') {
+      const result = await writes.deviceCode(await readJson(req), { by });
+      return sendJson(res, result.error ? 400 : 201, result);
+    }
+    const device = DEVICE_PATH.exec(pathname);
+    if (writes.topology && device && req.method === 'DELETE') {
+      const result = await writes.removeDevice(device[1], { by });
+      return sendJson(res, result.error ? 404 : 200, result);
     }
     return sendJson(res, 404, { error: 'not found' });
   } catch (error) {
@@ -379,6 +404,8 @@ async function main() {
   // pass, so a change applies from the next one.
   const settings = createSettings({ file: path.join(store.paths.liveDir, 'settings.json'), defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
   const notes = createNotes({ file: path.join(store.paths.liveDir, 'notes.json') });
+  // Rooms, access points and devices (backed up), and the devices' credentials (never backed up).
+  const topology = createTopology({ file: path.join(store.paths.liveDir, 'topology.json'), credentialsFile: path.join(store.paths.liveDir, 'devices.json') });
   const config = { node, targets: { gateway, firstHop: 'isp-first-hop', internet }, settings: settings.classify() };
   const gatewayAddress = targets.find((t) => t.label === 'lan-gateway')?.address ?? null;
   // Discovery passes in flight (and later the upkeep passes): shutdown waits for them before closing the store.
@@ -458,6 +485,24 @@ async function main() {
       publishSoon();
       return result;
     },
+    topology: ({ full }) => topology.describe({ full }),
+    updateTopology: async (body) => {
+      const result = await store.queue(async () => topology.update(body));
+      if (!result.error) publishSoon();
+      return result;
+    },
+    setFingerprint: async (body) => {
+      const result = await store.queue(async () => topology.setFingerprint(body));
+      if (!result.error) publishSoon();
+      return result;
+    },
+    // A code lives only in memory, so nothing is published until a device uses it.
+    deviceCode: async (body) => store.queue(async () => topology.createCode(body)),
+    removeDevice: async (id) => {
+      const result = await store.queue(async () => topology.remove(id));
+      if (!result.error) publishSoon();
+      return result;
+    },
   };
   const reports = createReports({ store, notes, timezone, internet, state });
   const server = createServer({ probe, state, api, suite, writes, reports });
@@ -478,6 +523,7 @@ async function main() {
     // live/ now holds the backup's notes and settings: read them again, so nothing older overwrites them.
     notes.reload();
     settings.reload();
+    topology.reload(); // and reconciled with the credentials, which the restore didn't touch
     applySettings({ pin: true });
   }
   await collector.start();
