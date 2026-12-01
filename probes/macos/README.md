@@ -33,6 +33,13 @@ Home Watch once a minute, so a room's lag shows up on Home Watch's page next to 
 3. macOS shows **"Background Items Added"**: that's the probe. It's listed in **System Settings → General → Login
    Items** as `home-watch-probe`.
 
+**Installing over SSH** works, but macOS won't let an SSH login start the agent in the desktop's session (the
+installer says so). It starts by itself at the next login on the Mac's screen; to start it now while someone is
+logged in there, run the `sudo launchctl bootstrap …` line the installer prints. Check it with
+`launchctl print gui/$(id -u)/home-watch-probe | grep state` (on the screen) or `tail` the probe's `probe.log`.
+The `sudo` lines need an admin account; on a standard account, an admin runs them with that account's user id
+(`id -u <name>`) in place of `$(id -u)`. Reinstalling over SSH while the probe runs is refused until it's stopped.
+
 Everything lives in `~/Library/Application Support/HomeWatchProbe`, readable only by you: the scripts, the device
 token, the settings, a queue of unsent minutes, and a small log (`probe.log`).
 
@@ -52,4 +59,6 @@ A LaunchAgent runs while you're logged in. For a Mac that should measure all the
 zsh "$HOME/Library/Application Support/HomeWatchProbe/uninstall.sh"   # or the copy from Home Watch
 ```
 
-Then remove the device in Home Watch (**Rooms and devices**), which revokes its token.
+Over SSH, stop it first with `sudo launchctl bootout gui/$(id -u)/home-watch-probe` (the uninstaller says so and
+removes nothing while the probe is still running). Then remove the device in Home Watch (**Rooms and devices**),
+which revokes its token.
