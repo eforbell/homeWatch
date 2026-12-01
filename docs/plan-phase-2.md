@@ -417,7 +417,10 @@ below are placeholders.
 |---|---|
 | Unprivileged pings every 0.2 s | **Yes**, under launchd, with no prompt. |
 | Pinning pings to Wi-Fi | **Yes**: `ping -b <interface>`. **Required:** this Mac had Ethernet on the same subnet, so unpinned pings to the router left by cable. Over Ethernet the router answered in 3.2 ms on average (worst 6.7 ms); pinned to Wi-Fi, 10.4 ms on average with a 94 ms spike in 50 pings. |
-| Per-reply times | **Yes**: `--apple-time` prefixes each line with the local time to the microsecond. With no reply, ping prints `Request timeout for icmp_seq N` as it sends the next packet, so every send is visible whether answered or not. That is a progress notice, not a verdict: the probe applies its own 2 s timeout by sequence number, and a reply after that counts as late. The times carry no date, so the probe tracks midnight. |
+| Per-send and per-reply records | **Yes**: `--apple-print-request` prints a line for **every request actually sent** (`64 bytes to …: icmp_seq=N`), and `--apple-time` prefixes every line with the local time to the microsecond. ping's own `Request timeout` notices are **not** usable: the review found they appear only when the count of outstanding packets reaches a new high, so an unanswered packet can have none, and ping advances its sequence even when a send fails. Times are wall-clock with no date. |
+| Scheduling | ping's 0.2 s schedule is not reliable: the review saw a 1.45 s gap between consecutive sends on a busy machine. The ICMP sequence is 16 bits, so at 5 per second it wraps after about 3 h 38 min. |
+| Watching for network changes | **Yes, unprivileged:** `route -n monitor` streams the kernel's routing-socket messages (interface up and down, addresses added and removed, routes changed) as they happen. `ipconfig getpacket <interface>` shows the DHCP server and lease, which change when the Mac joins another network. |
+| Clock steps | `sysctl kern.boottime` is readable; the kernel moves it when the wall clock is stepped, so a change in it marks a step. (Not yet exercised: stepping the clock needs admin.) |
 | The router | **Read per interface**: `ipconfig getoption <interface> router`. **Not** from the default route: a VPN held it here (a `utun` interface), so "the default gateway" would have been the tunnel. |
 | The router's MAC | **Yes**: `arp -n <router>` lists it per interface (`ifscope`). macOS drops leading zeros in each byte, so the probe normalizes it before comparing. |
 | Wi-Fi details | From `system_profiler SPAirPortDataType`: PHY mode, **channel, band and width**, **signal and noise**, transmit rate and MCS index. It takes about 4 s, so once a minute is fine. |
@@ -432,12 +435,43 @@ below are placeholders.
 - In "Measuring only at home", the router is **the measured interface's router**, read per
   interface, not the system's default route. The fingerprint is that router's address, its MAC on that
   interface, and that interface's subnet.
-- Sends and outcomes come from ping's own schedule: sequence numbers are the slots, `--apple-time` gives reply
-  times, and a sequence with no reply 2 s after it was sent is timed out. A sequence ping never reached (the
-  process was stopped or the Mac slept) is not measuring.
-- **Always on, on a Mac:** a LaunchAgent runs while its user is logged in. The Mac mini should log in
-  automatically after a power cut (System Settings → Users & Groups → automatic login); the MacBook Air must not
-  sleep with its lid closed, or it reads Quiet while closed. The installer says both.
+- **Slots come from the probe, not from ping.** The probe keeps its own ledger of 0.2 s slots on a monotonic
+  timeline: wall time minus `kern.boottime`, i.e. time since boot, which a wall-clock step doesn't move. Each
+  confirmed send (an `--apple-print-request` line) is placed in the slot its time falls in. Then, per slot:
+  - **answered**: a reply for that send arrived within 2 s of the send;
+  - **timed out**: a confirmed send with no reply within 2 s; this is loss. A reply after that counts as late;
+  - **missed**: no confirmed send landed in the slot (ping stalled, or a send failed); not loss.
+
+  Jitter pairs and loss runs use adjacent **slots**, never adjacent ICMP sequence numbers, so a scheduling gap
+  can't hide a missed slot or join two replies across it.
+- **ping runs are short:** each run is restarted every hour, well inside the 16-bit sequence's wrap, and the
+  ledger maps each run's sequence numbers to its own sends.
+- **Clock steps:** the probe reads `kern.boottime` every few seconds. A change of more than 1 s is a step: a new
+  clock epoch starts, and sends still awaiting a reply across the step are counted **not measuring**, not loss or
+  late, since their times can't be trusted. The midnight rollover of `--apple-time`'s date-less times is
+  resolved against the ledger's own timeline.
+- **A network change pauses measuring until home is verified again.** With the network name and access point ID
+  redacted, the probe can't see "a different Wi-Fi network" directly, so it listens instead. Any of these is a
+  link change, and stops measuring at once:
+  - a `route -n monitor` message for the measured interface (link down or up, an address added or removed) or
+    for its route to the router;
+  - a different DHCP server or a new lease in `ipconfig getpacket` (checked every 30 s, and on any of the above);
+  - a different channel or band in the minute's Wi-Fi reading.
+
+  To resume, the probe needs a **fresh** router MAC on the measured interface: it pings the router once, pinned
+  to that interface, then reads the entry for that interface with `arp -l -n -a -i <interface>`, which shows how
+  long each entry has left. A script can't flush the table without admin, so the entry counts as fresh only if its
+  remaining time shows it was resolved **after** the change. If the router doesn't answer, or no fresh entry
+  appears, the state is `unknown` until one does. This is
+
+  exercised under the LaunchAgent in the probe slice: turning Wi-Fi off and on, joining another network with the
+  same addresses (a phone hotspot set to the home's subnet), and a DHCP renewal.
+- **Always on, on a Mac:** a LaunchAgent runs only while its user is logged in. After a power cut, two separate
+  settings decide whether the probe comes back: **"Start up automatically after a power failure"** (Energy
+  settings) and **automatic login** (Users & Groups). **FileVault disables automatic login**, so on a
+  FileVault-protected Mac mini the probe waits at the unlock screen until someone logs in; Settings shows
+  "last heard from" so it's noticed. The MacBook Air must not sleep with its lid closed, or it reads Quiet while
+  closed. The installer explains all three and changes none of them.
 
 Still open for macOS: the installer's own path (download in the browser, Gatekeeper's view of a downloaded
 script, the Login Items notice), which is tested when the probe and installer exist.
@@ -646,7 +680,10 @@ Kept to a few files each. Each PR gets a review before merge.
 
 
 **The order being built:** the operator chose the Mac probe first, for a Mac mini and a MacBook Air that stay on
-and on Wi-Fi. So after the macOS spike: 4 (topology and enrollment), 6 (reporting), **9's macOS half**, then 8
+and on Wi-Fi. So after the macOS spike: 4 (topology and enrollment), **the spike's ingress check for the probe
+routes** (a tagged device, a kid's device and local mode through the real ingress, which 6 depends on), 6
+(reporting), **9's macOS half**, then 8
+
 (the Rooms section), so two floors are measured and shown before anything else. Then 3 and 5 (Check my
 connection), 7 (the second monitor), the Linux half of 9, and 10 (Windows), each preceded by its part of the
 spike.
