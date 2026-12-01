@@ -180,8 +180,19 @@ function localWriteAllowed(req, env = process.env) {
 // probes: the two machine routes (docs/plan-phase-2.md, "Over the tailnet, and the gate"), handled before the
 // household gate: { enroll(body), authenticate(token), report({ device, kind, body, member, t1 }) }.
 function createServer({ probe, state = {}, api = null, suite = null, writes = null, reports = null, probes = null }) {
+  // A read that throws (a malformed query, a file that can't be read) answers 500 instead of taking Home Watch down.
+  // The async routes (writes, probes, reports) catch their own errors.
   return http.createServer((req, res) => {
-    const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
+    try { route(req, res); } catch (error) {
+      console.warn(`[home-watch] ${req.method} ${req.url.split('?')[0]} failed: ${error.message}`);
+      if (!res.headersSent) sendJson(res, 500, { error: 'Something went wrong reading that; try again.' });
+      else res.destroy();
+    }
+  });
+  function route(req, res) {
+    let url;
+    try { url = new URL(req.url, 'http://home-watch.invalid'); } catch { return sendJson(res, 400, { error: 'A malformed address.' }); }
+    const { pathname, searchParams } = url;
     if (probes && PROBE_PATH.test(pathname)) { handleProbe(req, res, pathname, { probes, state, suite }); return; }
     const who = suite ? suite.gate(req, res, pathname) : { local: true };
     if (!who) return;
@@ -266,7 +277,7 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       if (file) return sendFile(res, file);
     }
     return sendJson(res, 404, { error: 'not found' });
-  });
+  }
 }
 
 // 'live' if something accepts connections on the socket path, 'stale' only when the connection is refused
@@ -364,6 +375,7 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
     const result = await probes.report({ device: device.id, kind: device.kind, token: auth[1], body, member, t1 });
     return sendJson(res, result.status || 200, result);
   } catch (error) {
+    if (res.headersSent) { res.destroy(); return undefined; } // nothing more can be said on this response
     if (error && error.status) {
       if (error.status === 413) res.setHeader('connection', 'close');
       return sendJson(res, error.status, { error: error.message });
@@ -418,6 +430,7 @@ async function handleWrite(req, res, pathname, who, writes) {
     }
     return sendJson(res, 404, { error: 'not found' });
   } catch (error) {
+    if (res.headersSent) { res.destroy(); return undefined; } // nothing more can be said on this response
     if (error && error.status) {
       if (error.status === 413) res.setHeader('connection', 'close');
       return sendJson(res, error.status, { error: error.message });
