@@ -790,6 +790,14 @@ Check my connection (5) needs only 3 and 4. The second monitor (7) needs only 4 
 - **A wall display:** a large-type view of the household banner and the room cards for a spare screen.
 - **Probes on phones:** iOS and Android don't allow a background pinger without an app. Check my connection
   covers phones for now.
+- **A system-wide Mac probe** (asked for 2026-12-01). Today's probe is a per-user LaunchAgent: it runs only while
+  the user who installed it is logged in (a locked screen or another user on the screen doesn't stop it; logging
+  out or a restart does). That fits a kid's own computer, which only matters while it's in use. For an always-on
+  Mac that should measure whoever is (or isn't) logged in, add `install.sh --system`: a **LaunchDaemon** installed
+  with `sudo`, started at boot and running as a dedicated low-privilege account, never root. Same probe, same
+  token and report route. Needs a short spike first: the Wi-Fi reading (`system_profiler`), `route -n monitor`
+  and unprivileged ping from a daemon with nobody logged in. It costs the "no password asked" property, so it stays
+  opt-in. FileVault still holds a Mac at the unlock screen after a power cut, daemon or not.
 
 ## Review history
 
