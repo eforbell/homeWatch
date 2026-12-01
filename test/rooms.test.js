@@ -306,12 +306,20 @@ test("placement: by its own batch after an outage; a reading that can't tell kee
   const kitchen = roomHistory({ ...base, roomId: 'r2', minutes: rows, readings });
   assert.deepEqual(kitchen.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['elsewhere', 'elsewhere', 'here', 'here', 'elsewhere', 'elsewhere']);
 
-  // In the kitchen, then a minute re-checking the network (state unknown, channel only) and one with a channel no
-  // access point lists: still the kitchen, and no change listed. Then away, then back on the wire.
-  const seq = [['home', wifi(36)], ['unknown', wifi(36)], ['home', wifi(11)], ['home', wifi(36)], ['away', wifi(36)], ['home', { link: 'wired' }]];
+  // In the kitchen, then a minute re-checking the network (state unknown, channel only) and one with no Wi-Fi
+  // reading: still the kitchen, and no change listed. Then away, then back on the wire.
+  const seq = [['home', wifi(36)], ['unknown', wifi(36)], ['home', null], ['home', wifi(36)], ['away', wifi(36)], ['home', { link: 'wired' }]];
   const rows2 = seq.map((_, i) => minute(i, { batch: `aaaaaaaaaaaa:${100 + i}` }));
   const readings2 = new Map([['aaaaaaaaaaaa', seq.map(([state, w], i) => ({ t: T + i * 60 + 60, batch: rows2[i].batch, state, wifi: w }))]]);
   const h = roomHistory({ ...base, binS: 60, roomId: 'r2', minutes: rows2, readings: readings2 });
   assert.deepEqual(h.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['here', 'here', 'here', 'here', 'elsewhere', 'elsewhere']);
   assert.deepEqual(h.devices[0].moves.map((m) => [m.t - T, m.kind, m.accessPoint ?? null]), [[300, 'away', null], [360, 'wired', null]]);
+
+  // From home on an access point that isn't in the list: its home room, like the live card, and listed as a change.
+  const seq3 = [['home', wifi(36)], ['home', wifi(11)]];
+  const rows3 = seq3.map((_, i) => minute(i, { batch: `aaaaaaaaaaaa:${200 + i}` }));
+  const readings3 = new Map([['aaaaaaaaaaaa', seq3.map(([state, w], i) => ({ t: T + i * 60 + 60, batch: rows3[i].batch, state, wifi: w }))]]);
+  const up = roomHistory({ ...base, binS: 60, roomId: 'r1', minutes: rows3, readings: readings3 });
+  assert.deepEqual(up.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['elsewhere', 'here']);
+  assert.deepEqual(up.devices[0].moves.map((m) => [m.kind, m.accessPoint, m.room]), [['wifi', null, 'Upstairs']]);
 });
