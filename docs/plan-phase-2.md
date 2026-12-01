@@ -558,8 +558,9 @@ A **Rooms** section below the internet section, visible to everyone:
 
   Tuned from the first day's data: a room card stamps **one pill per trouble**, so the room's own connection
   and the house internet read apart: **Laggy Wi-Fi** (slow or jumpy replies) or **Wi-Fi dropouts** (lost replies,
-  gaps; "connection" for a wired probe), and **Slow internet**, either or both; otherwise one pill (Smooth, Quiet,
-  Not enough data, No probe). Sentences give counts ("3 of 143 replies took over 100 ms, usually 16 ms") rather
+  gaps; "connection" for a wired probe), and **Slow internet**, either or both; otherwise one pill (**Good Wi-Fi**
+  or Good connection, **Probe offline**, Not enough data, No probe). Rooms with no probe at all share one line
+  after the cards. Sentences give counts ("3 of 143 replies took over 100 ms, usually 16 ms") rather
   than shares. A probe must have measured **5 of
   the 15 minutes** to be judged: a Mac waking for a moment to fetch mail, or dozing off, reads **Not enough data**
   instead of a verdict on a few hundred pings, and is left out of the room's totals. In the history strips, a

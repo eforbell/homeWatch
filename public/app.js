@@ -775,7 +775,7 @@
   });
 
   // ── Rooms ────────────────────────────────────────────────────────────────────────────────────────────
-  const ROOM_WORDS = { smooth: 'Smooth', spiky: 'Laggy Wi-Fi', internet: 'Slow internet', quiet: 'Quiet', few: 'Not enough data', empty: 'No probe' };
+  const ROOM_WORDS = { smooth: 'Good Wi-Fi', spiky: 'Laggy Wi-Fi', internet: 'Slow internet', quiet: 'Probe offline', few: 'Not enough data', empty: 'No probe' };
   const ROOM_TONES = { smooth: 'ok', spiky: 'warn', internet: 'warn', spiky_internet: 'bad', quiet: 'off', few: 'off', empty: 'off' };
   const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   // Measured long enough in the window to be judged (the server's rule: a Mac waking for a moment isn't).
@@ -812,7 +812,7 @@
     return laggy ? 'Laggy Wi-Fi' : 'Wi-Fi dropouts';
   }
   // The pills on a room card: one per trouble, so the room's own Wi-Fi and the house internet read apart
-  // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Smooth, Quiet, Not enough data, No probe).
+  // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Good Wi-Fi, Probe offline, Not enough data, No probe).
   function roomPills(room, body) {
     const worst = (room.status === 'spiky' || room.status === 'spiky_internet') ? worstOf(room, body) : null;
     const pills = [];
@@ -821,7 +821,9 @@
     if (pills.length) return pills;
     // The house internet is known whatever this room's probes did: a quiet room or one without enough data still
     // gets its pill when the internet stalled.
-    const own = { text: ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
+    // Good Wi-Fi, or a good connection when every probe judged here is on a cable.
+    const wiredOnly = room.status === 'smooth' && room.devices.filter((d) => judged(d, body)).every((d) => d.link === 'wired');
+    const own = { text: wiredOnly ? 'Good connection' : ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
     const stalled = (room.status === 'few' || room.status === 'quiet') && body.internet?.impairedS > 0;
     return stalled ? [own, { text: ROOM_WORDS.internet, tone: 'warn' }] : [own];
   }
