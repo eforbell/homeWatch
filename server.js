@@ -305,6 +305,8 @@ const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
 const PROBE_PATH = /^\/api\/probe\/(enroll|report)$/;
 const PROBE_FILE = /^\/probe\/(macos)\/(install\.sh|uninstall\.sh|home-watch-probe|ledger\.awk)$/;
 const PROBE_BODY_LIMIT = 256 * 1024;
+// Wall time with sub-millisecond precision, for the clock exchange (Date.now() rounds to whole milliseconds).
+const preciseNow = () => (performance.timeOrigin + performance.now()) / 1000;
 
 // The machine routes: a probe (or the second monitor) enrolling with a one-time code, and reporting with its device
 // token. Not for browsers: no Origin (a browser always sends one on a POST), no navigation, JSON with a Bearer token
@@ -320,7 +322,7 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
       return sendJson(res, 403, { error: "This address is for Home Watch's probes, not browsers.", code: 'not_for_browsers' });
     }
     if (state.restoring) return sendJson(res, 503, { error: 'Home Watch is restoring a backup; try again in a minute.', code: 'restoring' });
-    const t1 = Date.now() / 1000;
+    const t1 = preciseNow();
     const member = suite && suite.tailnet ? (suite.identity.identify(req.headers).member?.name ?? null) : null;
     if (pathname === '/api/probe/enroll') {
       const cutoff = t1 - 600;
@@ -636,7 +638,7 @@ async function main() {
         : { error: 'Unknown or removed device; enroll it again.', status: 401 }));
       if (result.error) return { error: result.error, status: result.status, code: result.code };
       applyProbes();
-      return { ack: result.ack, duplicate: result.duplicate, clock: ingest.issue(device, t1, Date.now() / 1000), settings: probeSettings() };
+      return { ack: result.ack, duplicate: result.duplicate, clock: ingest.issue(device, t1, preciseNow()), settings: probeSettings() };
     },
   };
   const server = createServer({ probe, state, api, suite, writes, reports, probes });

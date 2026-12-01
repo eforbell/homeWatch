@@ -161,29 +161,45 @@ wifi_json() {
 # --- the ping runs ----------------------------------------------------------------------------------------------
 
 typeset -a PIDS
+typeset -A TPID TADDR TINT   # per target: its run's pid, address and interval
 RUN_ID=0
 RUN_DIR=""
+
+# One target's ping run through the ledger, appending finished minutes to this run's spool file for it.
+run_one() { # target label
+  local t=$1
+  ( TZ=UTC0 exec /sbin/ping -b "$IFACE" --apple-print-request --apple-time -i "${TINT[$t]}" -W "$TIMEOUT_MS" "${TADDR[$t]}" 2>&1 ) \
+    | awk -v target="$t" -v interval="${TINT[$t]}" -v boot="$LAST_BOOT" -v epoch="$EPOCH" -v start="$EPOCHREALTIME" \
+          -v tickFile="$RUN/tick" -v timeoutMs="$TIMEOUT_MS" -v spikeMs="$SPIKE_MS" -f "$HERE/ledger.awk" >> "$RUN_DIR/$t.ndjson" &
+  TPID[$t]="$!"   # quoted: zsh leaves an unquoted $! unexpanded in an array-element assignment
+  PIDS=(${(v)TPID})
+}
 
 start_runs() {
   stop_runs
   (( RUN_ID += 1 ))
-  local start gw
-  start=$EPOCHREALTIME
+  local gw t
   RUN_DIR="$SPOOL/$EPOCH-$RUN_ID"; mkdir -p "$RUN_DIR"
   gw=$(ipconfig getoption "$IFACE" router 2>/dev/null)
   [[ $gw =~ $IPV4 ]] || gw=""
-  print -r -- "$start" > "$RUN/tick"
-  run_one() { # target label, address, interval
-    ( TZ=UTC0 exec /sbin/ping -b "$IFACE" --apple-print-request --apple-time -i "$3" -W "$TIMEOUT_MS" "$2" 2>/dev/null ) \
-      | awk -v target="$1" -v interval="$3" -v boot="$LAST_BOOT" -v epoch="$EPOCH" -v start="$start" -v tickFile="$RUN/tick" \
-            -v timeoutMs="$TIMEOUT_MS" -v spikeMs="$SPIKE_MS" -f "$HERE/ledger.awk" >> "$RUN_DIR/$1.ndjson" &
-    PIDS+=($!)
-  }
-  [[ -n $HOME_SERVER ]] && run_one home-server "$HOME_SERVER" "$I_HOME"
-  [[ -n $gw ]] && run_one lan-gateway "$gw" "$I_GW"
-  [[ -n $INTERNET ]] && run_one internet "$INTERNET" "$I_NET"
+  print -r -- "$EPOCHREALTIME" > "$RUN/tick"
+  TPID=(); TADDR=(); TINT=()
+  [[ -n $HOME_SERVER ]] && { TADDR[home-server]=$HOME_SERVER; TINT[home-server]=$I_HOME; }
+  [[ -n $gw ]] && { TADDR[lan-gateway]=$gw; TINT[lan-gateway]=$I_GW; }
+  [[ -n $INTERNET ]] && { TADDR[internet]=$INTERNET; TINT[internet]=$I_NET; }
+  for t in ${(k)TADDR}; do run_one $t; done
   RUN_SIG=$SETTINGS_SIG
   log "measuring on $IFACE ($LINK), epoch $EPOCH run $RUN_ID"
+}
+
+# Restarts any one run that ended (a jump in time, or ping exiting), leaving the others alone.
+restart_dead_runs() {
+  local t
+  for t in ${(k)TPID}; do
+    kill -0 ${TPID[$t]} 2>/dev/null && continue
+    log "$t run ended; starting it again"
+    run_one $t
+  done
 }
 
 # Stops a process and everything under it (deepest first), so nothing is left behind outside launchd.
@@ -193,17 +209,13 @@ kill_tree() {
   kill -TERM $1 2>/dev/null
 }
 
-# Stops the runs: whatever minute each was in is never written (not measuring).
+# Stops the runs: whatever minute each was in is never written (not measuring). ($! is the pipeline's last
+# process, awk; ping is its sibling, so it's stopped by name, for this process's own runs.)
 stop_runs() {
   local pid
   for pid in $PIDS; do kill_tree $pid; done
-  [[ -n $IFACE ]] && pkill -TERM -f "^/sbin/ping -b $IFACE --apple-print-request" 2>/dev/null
-  PIDS=()
-}
-runs_alive() {
-  local pid
-  for pid in $PIDS; do kill -0 $pid 2>/dev/null || return 1; done
-  (( ${#PIDS} ))
+  (( ${#PIDS} )) && pkill -TERM -P $$ -f "^/sbin/ping .*--apple-print-request" 2>/dev/null
+  PIDS=(); TPID=()
 }
 
 # --- home: verified, away, unknown, new_router ------------------------------------------------------------------
@@ -282,8 +294,10 @@ expired_json() {
 # next one). Each spool file is read once, up to the size seen first, and only whole minutes are taken.
 make_batch() {
   local f key from size got used n chunk lines="" room=$MAX_BATCH_LINES cal
+  typeset -A next_offset
   cal=$(get cal-epoch)
-  for f in $(ls -d "$SPOOL"/*/*.ndjson(N) 2>/dev/null | sort -V); do
+  # A glob, not ls: the default folder ("Application Support") has a space in it. (n): numeric order.
+  for f in "$SPOOL"/*/*.ndjson(Nn); do
     (( room > 0 )) || break
     key="sent-${${f#$SPOOL/}//\//_}"
     # This epoch's minutes wait until an exchange inside it goes with them.
@@ -296,7 +310,7 @@ make_batch() {
     used=${${(f)got}[1]}; n=${${(f)got}[2]}; chunk=${${(f)got}[3]:-}
     (( used > 0 )) || continue
     lines="${lines:+$lines,}$chunk"; (( room -= n ))
-    put "$key" $(( from + used ))
+    next_offset[$key]=$(( from + used ))
   done
   local seq vpn=false extra="" wifi
   seq=$(bump seq)
@@ -305,10 +319,16 @@ make_batch() {
   wifi=$(get run/wifi.json null)
   print -r -- "{\"v\":1,\"seq\":$seq,\"state\":\"$STATE\",\"version\":\"$VERSION\",\"os\":\"$OS\",\"vpn\":$vpn,\"epoch\":$EPOCH,\"wifi\":$wifi,\"minutes\":[${lines}]$extra" > "$OUTBOX/$seq.part"
   mv "$OUTBOX/$seq.part" "$OUTBOX/$seq.json"
-  # Spool folders from finished runs, fully batched, go.
-  local d done
+  # Only now that the batch is safe are the spool offsets moved on (a crash before this sends minutes twice, which
+  # Home Watch ignores, rather than never).
+  for key in ${(k)next_offset}; do put "$key" ${next_offset[$key]}; done
+  # Spool folders from finished runs, fully batched, go: never this job's run or a later one (the main loop may have
+  # started a new run since this job was forked).
+  local d done e r
   for d in "$SPOOL"/*(N/); do
-    [[ $d == "$RUN_DIR" ]] && continue
+    e=${${d:t}%%-*}; r=${${d:t}#*-}
+    [[ $e == <-> && $r == <-> ]] || continue
+    (( e > EPOCH || (e == EPOCH && r >= RUN_ID) )) && continue
     done=1
     for f in "$d"/*.ndjson(N); do (( $(counter "sent-${${f#$SPOOL/}//\//_}") >= $(stat -f %z "$f") )) || done=0; done
     if (( done )); then for f in "$d"/*.ndjson(N); do rm -f "$DIR/sent-${${f#$SPOOL/}//\//_}"; done; rm -rf "$d"; fi
@@ -321,15 +341,15 @@ drop_batch() { print -r -- "$1 $1" >> "$DIR/expired.txt"; log "batch $1 dropped:
 # Sends outbox batches oldest first, each closed with the clock exchange; stops at the first failure.
 send_batches() {
   (( EPOCHSECONDS >= $(counter retry-after) )) || return 0
-  local f seq body t0 reply code timing pre total boot0 err t1 t2
-  for f in $(ls "$OUTBOX" | grep '\.json$' | sort -n); do
-    seq=${f%.json}
+  local f seq body t3 reply code timing pre total boot0 err t1 t2
+  for f in "$OUTBOX"/*.json(Nn); do
+    f=${f:t}; seq=${f%.json}
     if (( EPOCHSECONDS - $(stat -f %m "$OUTBOX/$f") > 86000 )); then rm -f "$OUTBOX/$f"; drop_batch $seq "a day old, unsent"; continue; fi
     body="$(< "$OUTBOX/$f"),\"clock\":$(get clock.json null),\"expired\":$(expired_json)}"
     boot0=$(boottime)
-    t0=$EPOCHREALTIME
     reply=$(print -r -- "$body" | curl -sS --max-time 20 -w '\n%{http_code} %{time_pretransfer} %{time_total}' \
       -H 'content-type: application/json' -H @"$DIR/auth-header" --data-binary @- "$URL/api/probe/report" 2>>"$LOG")
+    t3=$EPOCHREALTIME
     timing=${reply##*$'\n'}; reply=${reply%$'\n'*}
     code=${timing%% *}; pre=${${timing#* }%% *}; total=${timing##* }
     case $code in
@@ -337,10 +357,12 @@ send_batches() {
         rm -f "$OUTBOX/$f"; : > "$DIR/expired.txt"
         t1=$(print -r -- "$reply" | plutil -extract clock.t1 raw -o - - 2>/dev/null)
         t2=$(print -r -- "$reply" | plutil -extract clock.t2 raw -o - - 2>/dev/null)
-        # The exchange spans the request itself (curl's start-up and connection set-up left out), and only if the
-        # clock didn't step meanwhile.
-        if [[ $t1 == <->.<-> && $t2 == <->.<-> && $pre == <->.<-> && $total == <->.<-> && "$(boottime)" == "$boot0" ]]; then
-          put clock.json "{\"t0\":$(( t0 + pre )),\"t1\":$t1,\"t2\":$t2,\"t3\":$(( t0 + total )),\"epoch0\":$EPOCH,\"epoch3\":$EPOCH}"
+        # The exchange spans the request itself: it ended as curl exited (t3; exiting is quick, starting isn't), and
+        # began time_total - time_pretransfer before that (curl's start-up and connection set-up left out).
+        # $EPOCH and $LAST_BOOT are this job's (from when it was forked): the exchange is labelled with that epoch
+        # only if the clock is still the one it belongs to, before and after the request.
+        if [[ $t1 == <->.<-> && $t2 == <->.<-> && $pre == <->.<-> && $total == <->.<-> && $boot0 == "$LAST_BOOT" && "$(boottime)" == "$LAST_BOOT" ]]; then
+          put clock.json "{\"t0\":$(( t3 - total + pre )),\"t1\":$t1,\"t2\":$t2,\"t3\":$t3,\"epoch0\":$EPOCH,\"epoch3\":$EPOCH}"
           put cal-epoch $EPOCH
         fi
         print -r -- "$reply" | plutil -extract settings json -o "$DIR/settings.json.tmp" - 2>/dev/null \
@@ -378,6 +400,7 @@ LAST_STATE=""; RUN_SIG=""
 
 while true; do
   # A clock step: the runs stop (unfinished minutes dropped) and a new epoch begins, whether or not anything runs.
+  vouch=$EPOCHREALTIME             # taken before the check, so the tick never vouches for a time after a step
   boot=$(boottime)
   if [[ $boot != "$LAST_BOOT" ]]; then
     stop_runs; LAST_BOOT=$boot; EPOCH=$(bump epoch); rm -f "$DIR/cal-epoch"; log "clock stepped; epoch $EPOCH"
@@ -408,8 +431,8 @@ while true; do
   fi
   [[ $STATE != "$LAST_STATE" ]] && { log "state: $STATE"; LAST_STATE=$STATE; }
   if [[ $STATE == home ]]; then
-    runs_alive || start_runs           # also restarts a run that died (a jump in time ends one)
-    print -r -- $EPOCHREALTIME > "$RUN/tick.tmp" && mv "$RUN/tick.tmp" "$RUN/tick"   # the clock is vouched for up to now
+    if (( ${#PIDS} )); then restart_dead_runs; else start_runs; fi
+    print -r -- $vouch > "$RUN/tick.tmp" && mv "$RUN/tick.tmp" "$RUN/tick"   # the clock is vouched for up to then
   elif (( ${#PIDS} )); then
     stop_runs
   fi

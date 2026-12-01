@@ -57,7 +57,6 @@ function bucket(r,    lo, hi, mid) {
   return lo
 }
 
-# "HH:MM:SS.ffffff" -> epoch seconds, rolling the day over when the time of day goes backwards by more than 12 h.
 # "HH:MM:SS.ffffff" -> epoch seconds. The first line takes the date that puts it nearest the run's start; later ones
 # roll over at midnight. A gap or a backward jump ends the run (see above).
 function wallOf(stamp,    p, secs, w) {
@@ -159,10 +158,8 @@ function flushMinutes(now,    m, s, open) {
   }
 }
 
-# A request sent: " 64 bytes to <address>: icmp_seq=N"
-$2 ~ /^[0-9]+$/ && $3 == "bytes" && $4 == "to" {
-  now = wallOf($1)
-  seq = $6; sub(/^icmp_seq=/, "", seq)
+# A send at `now` takes the next slot (slots skipped since the last send are missed); returns the slot.
+function takeSlot(now,    gap, k, j, slot) {
   if (lastSlot == "") {
     slot = int((now - boot) / interval + 0.5)
     firstSlot = slot
@@ -173,15 +170,28 @@ $2 ~ /^[0-9]+$/ && $3 == "bytes" && $4 == "to" {
     for (j = 1; j < k; j++) { outcome[lastSlot + j] = "missed"; sw[lastSlot + j] = lastSendWall + j * interval }
     slot = lastSlot + k
   }
-  outcome[slot] = "pending"
   sw[slot] = now
   lastSlot = slot
   lastSendWall = now
+  return slot
+}
+
+# A request sent: " 64 bytes to <address>: icmp_seq=N"
+$2 ~ /^[0-9]+$/ && $3 == "bytes" && $4 == "to" {
+  now = wallOf($1)
+  seq = $6; sub(/^icmp_seq=/, "", seq)
+  slot = takeSlot(now)
+  outcome[slot] = "pending"
   if (seq in pendingWall) { outcome[pendingSlot[seq]] = "timed_out" }   # wrapped onto an undecided send
   pendingWall[seq] = now; pendingSlot[seq] = slot
   expire(now); flushMinutes(now)
   next
 }
+
+# A send the system refused because the host is unreachable on the LAN ("ping: sendto: Host is down", printed with
+# no time and no request line once ARP gives up, about 20 s into an outage). That is the outage, not a stall: the
+# send counts as timed out (loss), at the time of the next timestamped line.
+/^ping: sendto: (Host is down|No route to host)/ { refused++; next }
 
 # A reply: " 64 bytes from <address>: icmp_seq=N ttl=T time=R ms"
 $2 ~ /^[0-9]+$/ && $3 == "bytes" && $4 == "from" {
@@ -200,8 +210,9 @@ $2 ~ /^[0-9]+$/ && $3 == "bytes" && $4 == "from" {
   next
 }
 
-# Anything else with a time on it ("Request timeout ..."): only moves the clock on.
+# Anything else with a time on it ("Request timeout ..."): moves the clock on, and places any refused send.
 $1 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\./ {
   now = wallOf($1)
+  for (; refused > 0; refused--) outcome[takeSlot(now)] = "timed_out"
   expire(now); flushMinutes(now)
 }

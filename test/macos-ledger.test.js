@@ -163,3 +163,19 @@ test("the first line's date is the one nearest the run's start (a run started ju
   const minutes = ledger(pingRun({ start: start + 0.2, seconds: 200, interval: 1 }), { interval: 1, start });
   assert.ok(minutes.every((m) => m.t >= DAY + 86400 - 60), 'filed after midnight, not a day early');
 });
+
+test('sends refused once ARP gives up ("sendto: Host is down", no request line) count as loss, not missed', () => {
+  const start = onSlot(DAY + 50000, 1);
+  const lines = ['PING 192.168.1.20 (192.168.1.20): 56 data bytes'];
+  for (let i = 0; i < 200; i += 1) {
+    const at = start + i;
+    if (i < 20) lines.push(`${stamp(at)} 64 bytes to 192.168.1.20: icmp_seq=${i}`, ...(i < 5 ? [`${stamp(at + 0.003)} 64 bytes from 192.168.1.20: icmp_seq=${i} ttl=64 time=3.000 ms`] : []));
+    else lines.push('ping: sendto: Host is down');
+    if (i >= 6) lines.push(`${stamp(at + 0.001)} Request timeout for icmp_seq ${i - 1}`);
+  }
+  const minutes = ledger(`${lines.join('\n')}\n`, { interval: 1, target: 'home-server', start });
+  const total = minutes.reduce((a, m) => ({ answered: a.answered + m.answered, timedOut: a.timedOut + m.timedOut, missed: a.missed + m.missed }), { answered: 0, timedOut: 0, missed: 0 });
+  assert.equal(total.answered, 5);
+  assert.equal(total.missed, 0, 'a host that is down is loss');
+  assert.ok(total.timedOut > 100, JSON.stringify(total));
+});
