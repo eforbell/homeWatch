@@ -767,6 +767,13 @@
   const ROOM_WORDS = { smooth: 'Smooth', spiky: 'Spiky', internet: 'Internet', spiky_internet: 'Spiky + internet', quiet: 'Quiet', empty: 'No probe' };
   const ROOM_TONES = { smooth: 'ok', spiky: 'warn', internet: 'warn', spiky_internet: 'bad', quiet: 'off', empty: 'off' };
   const pct = (share) => `${(share * 100).toFixed(share > 0 && share < 0.1 ? 1 : 0)}%`;
+  // How long ago, in the unit that reads best (a probe may have been off for days).
+  function ago(s) {
+    if (s < 90) return `${Math.max(0, Math.round(s))} s`;
+    if (s < 90 * 60) return `${Math.round(s / 60)} min`;
+    if (s < 48 * 3600) return `${Math.round(s / 3600)} h`;
+    return `${Math.round(s / 86400)} days`;
+  }
 
   // What made a connection not clean, worst first, in words.
   function troubles(h, body) {
@@ -780,13 +787,15 @@
 
   function roomSentence(room, body) {
     const stalled = body.internet ? `the house internet stalled for ${secs(body.internet.impairedS)}` : '';
+    // Without the internet's own readings yet, nothing is claimed about it.
+    const steadyInternet = body.internet ? ', while the house internet was steady' : '';
     const worst = room.devices.filter((d) => d.reporting && d.house && !d.house.clean)
       .sort((a, b) => b.house.spikeShare - a.house.spikeShare)[0];
     const why = worst ? troubles(worst.house, body).join(', ') : '';
     const who = worst && room.devices.filter((d) => d.reporting).length > 1 ? ` on ${worst.name}` : '';
     switch (room.status) {
       case 'smooth': return 'Steady connection to the house.';
-      case 'spiky': return `Spiky connection to the house${who}: ${why}, while the house internet was steady. That's usually Wi-Fi.`;
+      case 'spiky': return `Spiky connection to the house${who}: ${why}${steadyInternet}. That's usually Wi-Fi.`;
       case 'internet': return `The connection to the house was steady, but ${stalled}.`;
       case 'spiky_internet': return `Both: a spiky connection to the house${who} (${why}), and ${stalled}.`;
       case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
@@ -801,16 +810,16 @@
 
   function roomDevice(d, body) {
     const node = el('li', { class: 'room-device' });
-    node.append(el('span', { class: 'room-device-name' }, d.name));
+    node.append(el('span', { class: 'room-device-name' }, d.usuallyIn ? `${d.name} (usually in ${d.usuallyIn})` : d.name));
     const parts = [];
+    // Times against the server's clock, not this device's.
+    const heard = d.lastHeard ? `last heard ${ago(body.generatedAt - d.lastHeard)} ago` : 'not heard from yet';
     if (!d.reporting) {
-      parts.push(d.state === 'away' ? 'away from home'
-        : d.state === 'new_router' ? 'sees a different router' : d.lastHeard ? `last heard ${secs(Date.now() / 1000 - d.lastHeard)} ago` : 'not heard from yet');
+      parts.push(d.state === 'away' ? `away from home, ${heard}` : d.state === 'new_router' ? 'sees a different router' : heard);
     } else {
       if (d.link === 'wired') parts.push('wired');
       else if (d.link === 'wifi') {
-        const radio = [d.band ? `${d.band} GHz` : null, d.channel ? `ch ${d.channel}` : null].filter(Boolean).join(' ');
-        parts.push(['Wi-Fi', radio, d.signal ? `${d.signal.toLowerCase()} signal` : null].filter(Boolean).join(', '));
+        parts.push(['Wi-Fi', d.band ? `${d.band} GHz` : null, d.signal ? `${d.signal.toLowerCase()} signal` : null].filter(Boolean).join(', '));
       }
       if (d.accessPoint) parts.push(`near ${d.accessPoint}`);
       parts.push(connectionLine(d.house));

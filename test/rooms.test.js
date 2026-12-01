@@ -83,6 +83,9 @@ test('room status words', () => {
   // Quiet: last heard over 5 minutes ago, or away from home, or no device has measured anything.
   assert.equal(status({ live: heard({ lastHeard: NOW - 301 }) }), 'quiet');
   assert.equal(status({ live: heard({ state: 'away' }) }), 'quiet');
+  assert.equal(status({ live: heard({ state: 'new_router' }) }), 'quiet');
+  // "unknown" is a few seconds of re-checking after a network change: it still counts, with its minutes.
+  assert.equal(status({ live: heard({ state: 'unknown' }), minutes: fifteen({ spikes: 30 }) }), 'spiky');
   assert.equal(status({ live: () => null }), 'quiet');
   assert.equal(status({ minutes: [] }), 'quiet');
   // A room with no probe.
@@ -129,11 +132,17 @@ test('signal words and the access point a reading is near', () => {
   assert.equal(accessPointFor({ link: 'wifi', channel: 149, band: '5', bssid: null }, aps).name, 'Hallway mesh');
   assert.equal(accessPointFor({ link: 'wifi', channel: 36, band: '5', bssid: '02:00:5e:10:00:01' }, aps).name, 'Hallway mesh');
   assert.equal(accessPointFor({ link: 'wifi', channel: 6, band: '2.4' }, aps), null); // two share it: unknown
+  assert.equal(accessPointFor({ link: 'wifi', channel: 149, band: null }, aps), null); // no band: channels repeat across bands
   assert.equal(accessPointFor({ link: 'wired' }, aps), null);
 
   const v = view({ layout: layout({ accessPoints: aps }), live: heard({ wifi: { t: NOW - 20, link: 'wifi', channel: 149, band: '5', rssiDbm: -66, bssid: null } }) });
   const d = v.rooms[0].devices[0];
-  assert.deepEqual([d.link, d.band, d.channel, d.signal, d.accessPoint], ['wifi', '5', 149, 'Fair', 'Hallway mesh']);
+  assert.deepEqual([d.link, d.band, d.signal, d.accessPoint], ['wifi', '5', 'Fair', 'Hallway mesh']);
+  // Nothing the page doesn't show: no channel, signal level, radio id or address.
+  for (const key of ['channel', 'rssiDbm', 'bssid', 'wifi']) assert.equal(key in d, false, key);
+  // A device away from home shows no reading at all.
+  const away = view({ layout: layout({ accessPoints: aps }), live: heard({ state: 'away', wifi: { t: NOW - 20, link: 'wifi', channel: 149, band: '5', rssiDbm: -50 } }) });
+  assert.deepEqual([away.rooms[0].devices[0].signal, away.rooms[0].devices[0].accessPoint], [null, null]);
   // A stale reading says nothing.
   const old = view({ layout: layout({ accessPoints: aps }), live: heard({ wifi: { t: NOW - 600, link: 'wifi', channel: 149, band: '5', rssiDbm: -50 } }) });
   assert.equal(old.rooms[0].devices[0].signal, null);
@@ -159,4 +168,30 @@ test('GET api/rooms answers readers, and says when a restore is running', async 
     state.restoring = true;
     assert.deepEqual((await get()).body, { ready: false, restoring: true });
   } finally { server.close(); }
+});
+
+test('a device is placed in the room of the access point it is near, else its home room', () => {
+  const rooms = [{ id: 'r1', name: 'Upstairs' }, { id: 'r2', name: 'Main floor' }];
+  const aps = [{ id: 'a1', name: 'Main floor mesh', roomId: 'r2', bssids: [], channels: [{ channel: 36, band: '5' }] },
+    { id: 'a2', name: 'Loose', roomId: null, bssids: [], channels: [{ channel: 149, band: '5' }] }];
+  const near = (channel) => heard({ wifi: { t: NOW - 20, link: 'wifi', channel, band: '5', rssiDbm: -55 } });
+  const moved = view({ layout: layout({ rooms, accessPoints: aps }), live: near(36) });
+  assert.deepEqual(moved.rooms.map((r) => [r.name, r.status, r.devices.map((d) => d.name)]),
+    [['Upstairs', 'empty', []], ['Main floor', 'smooth', ['Mac mini']]]);
+  assert.equal(moved.rooms[1].devices[0].usuallyIn, 'Upstairs');
+  // An access point with no room, or none matched: its home room.
+  const home = view({ layout: layout({ rooms, accessPoints: aps }), live: near(149) });
+  assert.deepEqual(home.rooms[0].devices.map((d) => [d.name, d.accessPoint, d.usuallyIn]), [['Mac mini', 'Loose', null]]);
+});
+
+test('merging tolerates minutes without edge slots and in any order', () => {
+  const a = minute(0, { first: undefined, last: undefined, lossRunEnd: 3 });
+  const b = minute(1, { first: undefined, lossRunStart: 4 });
+  const m = mergeProbeMinutes([b, a]);
+  assert.equal(m.lossRunMax, 4); // no slots: never joined
+  assert.equal(m.jitterPairs, 598);
+  // Order is by the probe's own minute within an epoch, whatever the slot numbers say.
+  const late = minute(1, { first: { slot: 5, outcome: 'timed_out' }, lossRunStart: 2 });
+  const early = minute(0, { last: { slot: 4, outcome: 'timed_out' }, lossRunEnd: 2 });
+  assert.equal(mergeProbeMinutes([late, early]).lossRunMax, 4);
 });

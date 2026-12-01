@@ -557,6 +557,9 @@ async function main() {
       track(firstHop.discover('pin').catch(() => {}));
     }
   }
+  // The Rooms section's cached view (built below), dropped when the layout changes so a rename shows at once.
+  let roomsCache = { at: 0, view: null };
+  const roomsChanged = () => { roomsCache = { at: 0, view: null }; };
   const writes = {
     notes: (query) => notes.list(query),
     addNote: async (body, { by }) => {
@@ -582,7 +585,7 @@ async function main() {
     topology: ({ full }) => topology.describe({ full }),
     updateTopology: async (body) => {
       const result = await store.queue(async () => topology.update(body));
-      if (!result.error) publishSoon();
+      if (!result.error) { publishSoon(); roomsChanged(); }
       return result;
     },
     setFingerprint: async (body) => {
@@ -594,7 +597,7 @@ async function main() {
     deviceCode: async (body) => store.queue(async () => topology.createCode(body)),
     removeDevice: async (id) => {
       const result = await store.queue(async () => topology.remove(id));
-      if (!result.error) publishSoon();
+      if (!result.error) { publishSoon(); roomsChanged(); }
       return result;
     },
   };
@@ -634,13 +637,15 @@ async function main() {
     fingerprint: (({ router, mac, subnet } = {}) => (router ? { router, mac, subnet } : null))(topology.describe({ full: true }).fingerprint || {}),
   });
   // The Rooms section's view, built at most every 15 s however many pages ask (it reads the probe minute files).
-  let roomsCache = { at: 0, view: null };
   const rooms = () => {
     const at = Date.now() / 1000;
     if (roomsCache.view && at - roomsCache.at < 15) return roomsCache.view;
     const result = collector.latest();
+    // The house internet as the banner judges it: impaired time inside internet incidents (a blip shorter than an
+    // incident marks no room).
+    const spans = result ? iv.normalize(result.incidents.filter((i) => i.type === 'internet').map((i) => [i.start, i.closedAt ?? result.now])) : [];
     const internetNow = result
-      ? { impaired: result.quorum.impaired, known: iv.subtract([[result.from, result.now]], result.quorum.unknown) }
+      ? { impaired: iv.intersect(result.quorum.impaired, spans), known: iv.subtract([[result.from, result.now]], result.quorum.unknown) }
       : null;
     const { intervalsS, spikeMs } = probeSettings();
     const view = roomsView({ layout: topology.describe({ full: true }), minutes: ingest.minutes({ from: at - ROOMS_WINDOW_S, to: at }),
@@ -657,6 +662,7 @@ async function main() {
       const result = await store.queue(async () => topology.enroll(body));
       if (result.error) return result;
       publishSoon();
+      roomsChanged();
       return { ...result, settings: probeSettings() };
     },
     report: async ({ device, kind, token, body, member, t1 }) => {
