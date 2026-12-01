@@ -162,8 +162,8 @@ function readJson(req, limit = 8192) {
 }
 
 // In local mode nobody is signed in, so a write needs ADMIN_TOKEN (at least 16 characters, sent as X-Admin-Token);
-// without one configured, local mode is read-only. Tailnet mode's gate has already checked the parent role and the
-// origin. The comparison is of SHA-256 digests: equal lengths whatever was sent, so timingSafeEqual never throws.
+// without one configured, local mode is read-only. Tailnet mode's gate has already checked the origin, and the parent
+// role for every write but a room probe's code (handleWrite limits that one). The comparison is of SHA-256 digests: equal lengths whatever was sent, so timingSafeEqual never throws.
 const MIN_ADMIN_TOKEN = 16;
 function localWriteAllowed(req, env = process.env) {
   const expected = String(env.ADMIN_TOKEN || '');
@@ -198,7 +198,7 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       return sendJson(res, 200, who.local
         // The page can't know ADMIN_TOKEN (it's for API clients), so in local mode the page never offers changes.
         ? { mode: 'local', canWrite: false, canAddDevice: false, name: null, role: null }
-        : { mode: 'tailnet', canWrite: who.role === 'parent', canAddDevice: true, name: who.name ?? null, role: who.role ?? null });
+        : { mode: 'tailnet', canWrite: who.role === 'parent', canAddDevice: Boolean(writes && writes.topology), name: who.name ?? null, role: who.role ?? null });
     }
     if (writes && reading && pathname === '/api/notes') {
       const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
@@ -391,10 +391,13 @@ async function handleWrite(req, res, pathname, who, writes) {
     if (writes.topology && pathname === '/api/devices/code' && req.method === 'POST') {
       const body = await readJson(req);
       // Anyone in the household may add a room probe (their own computer); a second monitor is a parent's.
-      if (!who.local && who.role !== 'parent' && (!body || body.kind !== 'room')) {
-        return sendJson(res, 403, { error: 'A parent adds a second monitor.', code: 'parent_only' });
+      const parent = who.local || who.role === 'parent';
+      if (!parent && (!body || body.kind !== 'room')) {
+        const error = body && body.kind === 'monitor' ? 'A parent adds a second monitor.' : 'Only a room probe can be added here.';
+        return sendJson(res, 403, { error, code: 'parent_only' });
       }
-      const result = await writes.deviceCode(body, { by });
+      const member = parent ? null : String(who.memberId || who.userId || who.login || by || 'member');
+      const result = await writes.deviceCode(body, { by, member });
       return sendJson(res, result.error ? 400 : 201, result);
     }
     const device = DEVICE_PATH.exec(pathname);
@@ -599,7 +602,7 @@ async function main() {
       return result;
     },
     // A code lives only in memory, so nothing is published until a device uses it.
-    deviceCode: async (body) => store.queue(async () => topology.createCode(body)),
+    deviceCode: async (body, who) => store.queue(async () => topology.createCode(body, who)),
     removeDevice: async (id) => {
       const result = await store.queue(async () => topology.remove(id));
       if (!result.error) { publishSoon(); roomsChanged(); }

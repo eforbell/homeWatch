@@ -494,7 +494,7 @@
         });
         row.append(del);
       }
-      const bits = [d.kind === 'monitor' ? 'Second monitor' : 'Room probe', PLATFORMS[d.platform] || '', d.enrolledAt ? `added ${when(d.enrolledAt)}` : ''];
+      const bits = [d.kind === 'monitor' ? 'Second monitor' : 'Room probe', PLATFORMS[d.platform] || '', d.enrolledAt ? `added ${when(d.enrolledAt)}${d.addedBy ? ` by ${d.addedBy}` : ''}` : ''];
       const meta = el('span', { class: 'meta' }, `${bits.filter(Boolean).join(' · ')} · `);
       meta.append(el('span', { class: `status-${d.status}` }, STATUS[d.status] || d.status));
       if (d.restored) meta.append(document.createTextNode(' · restored from a backup: name it and pick its room'));
@@ -665,6 +665,7 @@
       clearInterval(codeTimer);
       codeTimer = setInterval(() => {
         if (Date.now() / 1000 > made.expiresAt) { clearInterval(codeTimer); return; }
+        if (document.hidden) return;
         if (layout) refreshDevices();
         refreshRooms();
       }, 10000);
@@ -807,7 +808,7 @@
       case 'internet': return `The connection to the house was steady, but ${stalled}.`;
       case 'spiky_internet': return `Both: a spiky connection to the house${who} (${why}), and ${stalled}.`;
       case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
-      default: return me.canWrite ? 'No probe in this room yet: add one under Rooms and devices.' : 'No probe in this room yet.';
+      default: return me.canAddDevice ? 'No probe in this room yet: add one under Add a device.' : 'No probe in this room yet.';
     }
   }
 
