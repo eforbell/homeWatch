@@ -442,8 +442,8 @@
     if (del) del.setAttribute('aria-label', `Remove ${roomName(i)}`);
   }
 
+  let pickedRoom = null; // the new device's room (the room itself, so removing an earlier one doesn't move it)
   function renderLayout() {
-    const pickedRoom = $('device-room').value; // the new device's room survives a rebuild
     $('rooms-edit').replaceChildren(...layout.rooms.map((r, i) => {
       const row = el('div', { class: 'layout-row' });
       const name = el('input', { type: 'text', maxlength: '40', value: r.name, placeholder: 'Living room' });
@@ -479,13 +479,13 @@
     }));
     if (!layout.aps.length) $('aps-edit').append(el('p', { class: 'fine' }, 'No access points yet.'));
 
-    $('devices-list').replaceChildren(...layout.devices.map((d) => {
+    $('devices-list').replaceChildren(...layout.devices.map((d, i) => {
       const row = el('div', { class: 'layout-row' });
       const name = el('input', { type: 'text', maxlength: '40', value: d.name });
       name.addEventListener('input', () => { d.name = name.value; d.changed = true; });
       const room = roomSelect(d.room);
       room.addEventListener('change', () => { d.room = room.value === '' ? -1 : Number(room.value); d.changed = true; });
-      row.append(field('Device', name), field(`${d.name}: room`, room));
+      row.append(field(`Device ${i + 1}`, name), field(`Device ${i + 1}: room`, room));
       if (d.status !== 'removed') {
         const del = el('button', { type: 'button', class: 'btn-text', 'aria-label': `Remove the device ${d.name}` }, 'Remove');
         del.addEventListener('click', async () => {
@@ -504,8 +504,9 @@
     }));
     if (!layout.devices.length) $('devices-list').append(el('p', { class: 'fine' }, 'No devices yet. Add one below.'));
 
-    const deviceRoom = roomSelect(pickedRoom === '' || pickedRoom == null ? -1 : Number(pickedRoom), { none: 'Pick later' });
+    const deviceRoom = roomSelect(pickedRoom ? layout.rooms.indexOf(pickedRoom) : -1, { none: 'Pick later' });
     deviceRoom.id = 'device-room';
+    deviceRoom.addEventListener('change', () => { pickedRoom = deviceRoom.value === '' ? null : layout.rooms[Number(deviceRoom.value)]; });
     $('device-room').replaceWith(deviceRoom);
 
     const fp = layout.fingerprint;
@@ -516,6 +517,7 @@
 
   const roomsSnapshot = (body) => JSON.stringify([body.rooms, body.accessPoints]);
   function fromServer(body) {
+    generation += 1;
     const roomOf = (id) => body.rooms.findIndex((r) => r.id === id);
     loadedRooms = roomsSnapshot(body);
     layout = {
@@ -526,6 +528,7 @@
         channelsText: (a.channels || []).map((c) => `${c.channel}/${c.band}`).join(', '), bssidsText: (a.bssids || []).join(', ') })),
       devices: body.devices.map((d) => ({ ...d, room: roomOf(d.homeRoomId), changed: false })),
     };
+    pickedRoom = pickedRoom?.id ? layout.rooms.find((r) => r.id === pickedRoom.id) || null : null;
     renderLayout();
   }
 
@@ -540,14 +543,17 @@
 
   // Takes in what changed elsewhere (devices enrolled or removed) without losing unsaved edits, as long as nobody
   // changed the rooms or access points meanwhile; if they did, offers to load the latest instead.
+  let generation = 0; // bumped by every load and save: a refresh that started before one is stale
   async function refreshDevices() {
     if (!layout) return loadLayout();
+    const started = generation;
     let body;
     try { body = await getJson('api/topology'); } catch { return undefined; }
-    if (body.revision === layout.revision) return undefined;
+    if (started !== generation || body.revision === layout.revision) return undefined;
     if (roomsSnapshot(body) !== loadedRooms) { offerLatest(); return undefined; }
     const edits = new Map(layout.devices.filter((d) => d.changed).map((d) => [d.id, d]));
-    const roomOf = (id) => body.rooms.findIndex((r) => r.id === id);
+    // Rooms are positions in this page's list, which may hold unsaved edits: look each room up there.
+    const roomOf = (id) => (id ? layout.rooms.findIndex((r) => r.id === id) : -1);
     layout.revision = body.revision;
     layout.fingerprint = body.fingerprint || null;
     layout.devices = body.devices.map((d) => {
@@ -576,8 +582,13 @@
     }
     return out;
   }
-  const roomRef = (i) => (i >= 0 ? (layout.rooms[i].id ? { roomId: layout.rooms[i].id } : { roomIndex: i }) : { roomId: null });
+  const roomRef = (i) => {
+    const room = i >= 0 ? layout.rooms[i] : null;
+    if (!room) return { roomId: null };
+    return room.id ? { roomId: room.id } : { roomIndex: i };
+  };
 
+  $('layout-card').addEventListener('input', () => { if ($('layout-msg').textContent === 'Saved.') say('layout-msg', ''); });
   $('add-room').addEventListener('click', () => {
     if (!layout) return;
     layout.rooms.push({ name: '' });
@@ -619,7 +630,7 @@
   // ever put in a command).
   function homeWatchUrl() {
     const url = new URL('.', window.location.href).href.replace(/\/$/, '');
-    return /^(https:\/\/[A-Za-z0-9.-]+(:\d+)?|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)(\/[A-Za-z0-9._~-]+)*$/.test(url) ? url : null;
+    return /^(https:\/\/[A-Za-z0-9.-]+(:\d+)?|http:\/\/127\.0\.0\.1:\d+)(\/[A-Za-z0-9._~-]+)*$/.test(url) ? url : null;
   }
   function installSteps(kind, platform, code) {
     const url = homeWatchUrl();
@@ -644,6 +655,7 @@
       box.append(el('div', {}, `Code for ${made.name}:`), el('div', { class: 'code' }, made.code),
         el('div', { class: 'fine' }, `Works once, until ${clock(made.expiresAt)}. The device appears below once it's enrolled.`));
       if (steps) box.append(el('div', { class: 'fine' }, 'On that Mac, in Terminal (read install.sh before running it):'), el('pre', {}, steps));
+      else if (kind === 'room' && platform === 'macos') box.append(el('div', { class: 'fine' }, 'Open Home Watch at its https address to see the install commands (this address can\'t be used by the installer).'));
       $('device-code').replaceChildren(box);
       say('device-msg', '');
       $('device-name').value = '';
