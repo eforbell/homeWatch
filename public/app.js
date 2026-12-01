@@ -775,8 +775,7 @@
   });
 
   // ── Rooms ────────────────────────────────────────────────────────────────────────────────────────────
-  const ROOM_WORDS = { smooth: 'Smooth', spiky: 'Laggy Wi-Fi', internet: 'Internet', spiky_internet: 'Laggy Wi-Fi + internet', quiet: 'Quiet',
-    few: 'Not enough data', empty: 'No probe' };
+  const ROOM_WORDS = { smooth: 'Smooth', spiky: 'Laggy Wi-Fi', internet: 'Slow internet', quiet: 'Quiet', few: 'Not enough data', empty: 'No probe' };
   const ROOM_TONES = { smooth: 'ok', spiky: 'warn', internet: 'warn', spiky_internet: 'bad', quiet: 'off', few: 'off', empty: 'off' };
   const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   // Measured long enough in the window to be judged (the server's rule: a Mac waking for a moment isn't).
@@ -794,31 +793,55 @@
   function troubles(h, body) {
     const out = [];
     const lost = h.sends - h.answered;
-    if (h.spikeShare >= body.clean.spikeShare) out.push(`${h.spikes} of ${h.answered} checks took over ${body.spikeMs} ms (usually ${ms(h.medianMs)})`);
+    if (h.spikeShare >= body.clean.spikeShare) out.push(`${h.spikes} of ${h.answered} replies took over ${body.spikeMs} ms (usually ${ms(h.medianMs)})`);
     if (h.gapS >= body.clean.gapS) out.push(`no replies at all for ${secs(h.gapS)}`);
     if (lost && h.lossShare >= body.clean.lossShare) out.push(`${lost} of ${h.sends} checks lost`);
     if (h.jitterMs != null && h.jitterMs >= body.clean.jitterMs) out.push(`reply times jumping by ${ms(h.jitterMs)} on average`);
     return out;
   }
 
+  // What a room's not-clean connection is, in the household's words: "laggy" for slow or jumpy replies, "dropouts"
+  // for lost ones and gaps; Wi-Fi unless the device is known to be wired.
+  function worstOf(room, body) {
+    return room.devices.filter((d) => judged(d, body) && !d.house.clean).sort((a, b) => b.house.spikeShare - a.house.spikeShare)[0] || null;
+  }
+  function troubleWords(d, body) {
+    const h = d.house;
+    const laggy = h.spikeShare >= body.clean.spikeShare || (h.jitterMs != null && h.jitterMs >= body.clean.jitterMs);
+    const wired = d.link === 'wired';
+    const what = laggy ? 'Laggy' : (wired ? 'Dropouts on the' : 'Wi-Fi');
+    if (wired) return laggy ? 'Laggy connection' : 'Connection dropouts';
+    return laggy ? 'Laggy Wi-Fi' : `${what} dropouts`;
+  }
+  // The pills on a room card: one per trouble, so the room's own Wi-Fi and the house internet read apart
+  // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Smooth, Quiet, Not enough data, No probe).
+  function roomPills(room, body) {
+    const worst = (room.status === 'spiky' || room.status === 'spiky_internet') ? worstOf(room, body) : null;
+    const pills = [];
+    if (room.status === 'spiky' || room.status === 'spiky_internet') pills.push({ text: worst ? troubleWords(worst, body) : ROOM_WORDS.spiky, tone: 'warn' });
+    if (room.status === 'internet' || room.status === 'spiky_internet') pills.push({ text: ROOM_WORDS.internet, tone: 'warn' });
+    return pills.length ? pills : [{ text: ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' }];
+  }
+
   function roomSentence(room, body) {
     const stalled = body.internet ? `the house internet stalled for ${secs(body.internet.impairedS)}` : '';
     // Without the internet's own readings yet, nothing is claimed about it.
     const steadyInternet = body.internet ? ', while the house internet was steady' : '';
-    const worst = room.devices.filter((d) => judged(d, body) && !d.house.clean)
-      .sort((a, b) => b.house.spikeShare - a.house.spikeShare)[0];
+    const worst = worstOf(room, body);
     const why = worst ? troubles(worst.house, body).join('; ') : '';
     const who = worst && room.devices.filter((d) => judged(d, body)).length > 1 ? ` on ${worst.name}` : '';
-    const wifi = worst && worst.link === 'wired' ? 'A laggy connection to the house' : 'Laggy Wi-Fi';
+    const wifi = worst ? troubleWords(worst, body) : '';
     const few = room.devices.filter((d) => d.reporting && d.house);
     switch (room.status) {
       case 'smooth': return 'Steady connection to the house.';
       case 'spiky': return `${wifi}${who}: ${why}${steadyInternet}.`;
       case 'internet': return `The connection to the house was steady, but ${stalled}.`;
-      case 'spiky_internet': return `Two things: ${wifi.toLowerCase()}${who} (${why}), and ${stalled}.`;
+      // Two troubles, two pills, two sentences: the room's Wi-Fi, then the house internet.
+      case 'spiky_internet': return `${wifi}${who}: ${why}. Separately, ${stalled}.`;
       case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
-      case 'few': return `${few.map((d) => `${d.name} measured for only ${plural(d.house.minutes, 'minute')}`).join('; ')} of the last ${secs(body.windowS)}, `
-        + `probably waking up or going to sleep: not enough to judge${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
+      // Why it measured so little isn't known (asleep, just woken, or off the network part of the time): not guessed.
+      case 'few': return `In the last ${secs(body.windowS)}, ${few.map((d) => `${d.name} measured for only ${plural(d.house.minutes, 'minute')}`).join(' and ')}: `
+        + `not enough to judge${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
       default: {
         // Its probe is measuring from another room right now (a laptop carried downstairs).
         const away = room.elsewhere || [];
@@ -868,7 +891,9 @@
     $('rooms').replaceChildren(...body.rooms.map((room) => {
       const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
       const head = el('div', { class: 'room-head' });
-      head.append(el('h3', { class: 'room-name' }, room.name ?? 'No room set'), el('span', { class: 'room-word' }, ROOM_WORDS[room.status] || room.status));
+      const pills = el('div', { class: 'room-pills' });
+      pills.append(...roomPills(room, body).map((p) => el('span', { class: `room-word is-${p.tone}` }, p.text)));
+      head.append(el('h3', { class: 'room-name' }, room.name ?? 'No room set'), pills);
       node.append(head, el('p', { class: 'room-sentence' }, roomSentence(room, body)));
       // The room's own totals only when they add up more than one device (otherwise the device line says it).
       if (room.house && room.status !== 'quiet' && room.devices.filter((d) => judged(d, body)).length > 1) {
@@ -1033,7 +1058,7 @@
     }
     wrap.append(axis);
     wrap.append(el('p', { class: 'fine hist-legend' },
-      `Line: typical round trip to the house (1 ms to 1 s). Orange: laggy (over ${Math.round(body.clean.spikeShare * 100)}% of replies took over ${body.spikeMs} ms). Red: lost replies. Gray band: measuring from another room. Blank: off, asleep or away.`));
+      `Line: typical round trip to the house (1 ms to 1 s). Orange: laggy (${Math.round(body.clean.spikeShare * 100)}% or more of replies took over ${body.spikeMs} ms). Red: lost replies. Gray band: measuring from another room. Pale: off, asleep or away.`));
     return wrap;
   }
 

@@ -94,6 +94,8 @@ test('room status words', () => {
   assert.equal(status({ minutes: brief }), 'few');
   assert.equal(status({ minutes: fifteen({ spikes: 30 }).slice(-5) }), 'spiky', 'five minutes is enough');
   assert.equal(view().minMinutes, 5);
+  // Too little to say the connection was steady, even while the internet stalled (the page adds the stall).
+  assert.equal(status({ minutes: brief, internet: { impaired: [[NOW - 100, NOW - 60]], known: steady.known } }), 'few');
   // A room with no probe.
   assert.equal(view({ layout: layout({ devices: [] }) }).rooms[0].status, 'empty');
   // No analysis yet: the internet half is unknown, not impaired.
@@ -109,6 +111,13 @@ test('a probe with too little data neither makes a room laggy nor counts in its 
   assert.equal(v.rooms[0].status, 'smooth');
   assert.equal(v.rooms[0].house.minutes, 15, 'the brief probe is left out of the room\'s totals');
   assert.equal(v.rooms[0].devices[1].house.minutes, 2, 'its own numbers are still shown');
+  // The same when the brief one is a visitor from another room (placed here by its access point).
+  const rooms = [{ id: 'r1', name: 'Upstairs' }, { id: 'r2', name: 'Main floor' }];
+  const aps = [{ id: 'a1', name: 'Hallway mesh', roomId: 'r1', bssids: [], channels: [{ channel: 149, band: '5' }] }];
+  const visitor = [devices[0], { ...devices[1], homeRoomId: 'r2' }];
+  const live = (id) => ({ state: 'home', lastHeard: NOW - 30, wifi: id === 'bbbbbbbbbbbb' ? { t: NOW - 20, link: 'wifi', channel: 149, band: '5' } : null });
+  const w = view({ layout: layout({ devices: visitor, rooms, accessPoints: aps }), live, minutes: [...fifteen(), ...fifteen({ device: 'bbbbbbbbbbbb', spikes: 30 }).slice(-2)] });
+  assert.deepEqual([w.rooms[0].status, w.rooms[0].devices.map((d) => d.name)], ['smooth', ['Mac mini', 'MacBook Air']]);
 });
 
 test('a room adds its devices; one spiky device makes it spiky; devices elsewhere are placed', () => {
