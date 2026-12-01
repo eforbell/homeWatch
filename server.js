@@ -180,7 +180,16 @@ function localWriteAllowed(req, env = process.env) {
 // probes: the two machine routes (docs/plan-phase-2.md, "Over the tailnet, and the gate"), handled before the
 // household gate: { enroll(body), authenticate(token), report({ device, kind, body, member, t1 }) }.
 function createServer({ probe, state = {}, api = null, suite = null, writes = null, reports = null, probes = null }) {
+  // A read that throws (a malformed query, a file that can't be read) answers 500 instead of taking Home Watch down.
+  // The async routes (writes, probes, reports) catch their own errors.
   return http.createServer((req, res) => {
+    try { route(req, res); } catch (error) {
+      console.warn(`[home-watch] ${req.method} ${req.url.split('?')[0]} failed: ${error.message}`);
+      if (!res.headersSent) sendJson(res, 500, { error: 'Something went wrong reading that; try again.' });
+      else res.destroy();
+    }
+  });
+  function route(req, res) {
     const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
     if (probes && PROBE_PATH.test(pathname)) { handleProbe(req, res, pathname, { probes, state, suite }); return; }
     const who = suite ? suite.gate(req, res, pathname) : { local: true };
@@ -266,7 +275,7 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       if (file) return sendFile(res, file);
     }
     return sendJson(res, 404, { error: 'not found' });
-  });
+  }
 }
 
 // 'live' if something accepts connections on the socket path, 'stale' only when the connection is refused

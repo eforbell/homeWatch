@@ -83,6 +83,8 @@ test('api/history: minute rows, the incidents (latest state per id) and the even
   assert.equal(inc.settings, undefined, "thresholds stay out of the page's payload");
   assert.ok(Array.isArray(body.events));
   assert.ok(api.history({ from: T0 + 10, to: T0 }).error);
+  // A date a Date can't hold, or far in the future, is refused rather than thrown on.
+  for (const to of [-1e13, 1e13, 0, T0 + 30 * 86400]) assert.equal(api.history({ to }).error, 'to is out of range', String(to));
   await collector.stop();
 });
 
@@ -97,6 +99,26 @@ test('the server routes api/status and api/history; history refuses a backwards 
     assert.equal((await fetch(`${base}/api/history?from=20&to=10`)).status, 400);
     assert.equal((await fetch(`${base}/api/status`, { method: 'POST' })).status, 404);
   } finally {
+    server.close();
+  }
+});
+
+test('a read that throws answers 500, and the server keeps serving', async () => {
+  let fail = true;
+  const api = { status: () => { if (fail) throw new RangeError('Invalid time value'); return { ready: true }; } };
+  const server = createServer({ probe: { health: () => ({ alive: true, lastSampleAgeS: 0 }) }, api });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const res = await fetch(`${base}/api/status`);
+    assert.equal(res.status, 500);
+    assert.doesNotMatch(await res.text(), /Invalid time value/, 'no internals in the answer');
+    fail = false;
+    assert.equal((await fetch(`${base}/api/status`)).status, 200);
+  } finally {
+    console.warn = warn;
     server.close();
   }
 });
