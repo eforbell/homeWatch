@@ -8,7 +8,7 @@ const os = require('os');
 const path = require('path');
 
 const { createSuiteIdentity } = require('../lib/suite-identity');
-const { CODE_TTL_S, createTopology, normalizeMac } = require('../lib/topology');
+const { CODE_TTL_S, createTopology, normalizeFingerprint, normalizeMac } = require('../lib/topology');
 const { createServer } = require('../server');
 
 const made = [];
@@ -306,4 +306,13 @@ test('local mode: read-only without ADMIN_TOKEN; with it, the full layout and th
   } finally {
     if (prior === undefined) delete process.env.ADMIN_TOKEN; else process.env.ADMIN_TOKEN = prior;
   }
+});
+
+test('fingerprint subnets compare as networks; a router outside its subnet is refused; tabs in names collapse', () => {
+  assert.deepEqual(normalizeFingerprint({ router: '192.168.1.1', mac: '2:0:5e:10:0:1', subnet: '192.168.1.77/24' }),
+    { router: '192.168.1.1', mac: '02:00:5e:10:00:01', subnet: '192.168.1.0/24' });
+  assert.equal(normalizeFingerprint({ router: '10.0.0.1', mac: '2:0:5e:10:0:1', subnet: '192.168.1.0/24' }), null);
+  const { topo } = make();
+  assert.equal(topo.update({ revision: '0', rooms: [{ name: 'Main\tfloor' }] }).topology.rooms[0].name, 'Main floor');
+  assert.match(topo.update({ revision: topo.describe().revision, rooms: [{ name: 'Den​' }] }).error, /needs a name/, 'no zero-width characters');
 });
