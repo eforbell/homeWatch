@@ -22,6 +22,7 @@ const { createNotes } = require('./lib/notes');
 const { ReportError, createReports } = require('./lib/report');
 const { createSettings } = require('./lib/settings');
 const { createTopology } = require('./lib/topology');
+const { createProbeIngest } = require('./lib/probe-ingest');
 const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
 const { createPingProbe } = require('./lib/ping-probe');
@@ -174,9 +175,12 @@ function localWriteAllowed(req, env = process.env) {
 // layout ({ notes(query), addNote(body, who), removeNote(id, who), settings(), updateSettings(body, who),
 // topology({ full }), updateTopology(body, who), setFingerprint(body, who), deviceCode(body, who),
 // removeDevice(id, who) }).
-function createServer({ probe, state = {}, api = null, suite = null, writes = null, reports = null }) {
+// probes: the two machine routes (docs/plan-phase-2.md, "Over the tailnet, and the gate"), handled before the
+// household gate: { enroll(body), authenticate(token), report({ device, kind, body, member, t1 }) }.
+function createServer({ probe, state = {}, api = null, suite = null, writes = null, reports = null, probes = null }) {
   return http.createServer((req, res) => {
     const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
+    if (probes && PROBE_PATH.test(pathname)) { handleProbe(req, res, pathname, { probes, state, suite }); return; }
     const who = suite ? suite.gate(req, res, pathname) : { local: true };
     if (!who) return;
     const reading = req.method === 'GET' || req.method === 'HEAD';
@@ -288,6 +292,50 @@ function acquireLock(lockPath, pid = process.pid) {
 }
 
 const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
+const PROBE_PATH = /^\/api\/probe\/(enroll|report)$/;
+const PROBE_BODY_LIMIT = 256 * 1024;
+
+// The machine routes: a probe (or the second monitor) enrolling with a one-time code, and reporting with its device
+// token. Not for browsers: no Origin (a browser always sends one on a POST), no navigation, JSON with a Bearer token
+// (or the code); no CORS is ever granted, so another site's page can't even ask. A member's identity is recorded
+// when present but isn't needed: tagged devices (a server, a shared PC) carry none. Refused while a restore runs.
+// Failed enrollments are limited (a code is ~40 bits and lives 15 minutes).
+const enrollFailures = [];
+async function handleProbe(req, res, pathname, { probes, state, suite }) {
+  try {
+    if (req.method !== 'POST') { res.setHeader('allow', 'POST'); return sendJson(res, 405, { error: 'POST only.' }); }
+    if (req.headers.origin || req.headers['sec-fetch-mode'] === 'navigate') {
+      return sendJson(res, 403, { error: "This address is for Home Watch's probes, not browsers.", code: 'not_for_browsers' });
+    }
+    if (state.restoring) return sendJson(res, 503, { error: 'Home Watch is restoring a backup; try again in a minute.', code: 'restoring' });
+    const t1 = Date.now() / 1000;
+    const member = suite && suite.tailnet ? (suite.identity.identify(req.headers).member?.name ?? null) : null;
+    if (pathname === '/api/probe/enroll') {
+      const cutoff = t1 - 600;
+      while (enrollFailures.length && enrollFailures[0] < cutoff) enrollFailures.shift();
+      if (enrollFailures.length >= 20) return sendJson(res, 429, { error: 'Too many wrong codes; wait ten minutes.', code: 'slow_down' });
+      const result = await probes.enroll(await readJson(req));
+      if (result.error) {
+        if (result.code === 'bad_code') enrollFailures.push(t1);
+        return sendJson(res, result.code === 'bad_code' ? 403 : 400, result);
+      }
+      return sendJson(res, 201, result);
+    }
+    const auth = /^Bearer (\S+)$/.exec(req.headers.authorization || '');
+    const device = auth ? probes.authenticate(auth[1]) : null;
+    if (!device) return sendJson(res, 401, { error: 'Unknown or removed device; enroll it again.', code: 'unknown_device' });
+    const body = await readJson(req, PROBE_BODY_LIMIT);
+    const result = await probes.report({ device: device.id, kind: device.kind, body, member, t1 });
+    return sendJson(res, result.status || 200, result);
+  } catch (error) {
+    if (error && error.status) {
+      if (error.status === 413) res.setHeader('connection', 'close');
+      return sendJson(res, error.status, { error: error.message });
+    }
+    console.warn(`[home-watch] ${req.method} ${pathname} failed: ${error.message}`);
+    return sendJson(res, 500, { error: 'That failed; nothing was recorded.' });
+  }
+}
 const DEVICE_PATH = /^\/api\/devices\/([0-9a-f]{12})$/;
 
 async function handleWrite(req, res, pathname, who, writes) {
@@ -383,6 +431,26 @@ function storeConfig(env = process.env) {
     timezone: env.HOUSEHOLD_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     node: env.HOME_WATCH_NODE || os.hostname(),
   };
+}
+
+// The home server's own LAN address, which probes ping as "home-server": HOME_SERVER_LAN, or the IPv4 address of the
+// interface on the LAN gateway's subnet.
+function homeServerLan(gateway, env = process.env, interfaces = os.networkInterfaces()) {
+  const set = String(env.HOME_SERVER_LAN || '').trim();
+  if (set) {
+    if (!IPV4.test(set)) throw new Error(`HOME_SERVER_LAN must be an IPv4 address, not '${set}'`);
+    return set;
+  }
+  if (!gateway) return null;
+  const toInt = (a) => a.split('.').reduce((n, o) => (n * 256) + Number(o), 0);
+  for (const list of Object.values(interfaces)) {
+    for (const a of list || []) {
+      if (a.family !== 'IPv4' || a.internal || !a.netmask) continue;
+      const mask = toInt(a.netmask);
+      if (((toInt(a.address) & mask) >>> 0) === ((toInt(gateway) & mask) >>> 0)) return a.address;
+    }
+  }
+  return null;
 }
 
 async function main() {
@@ -505,7 +573,38 @@ async function main() {
     },
   };
   const reports = createReports({ store, notes, timezone, internet, state });
-  const server = createServer({ probe, state, api, suite, writes, reports });
+
+  // Probes: enrollment and reports (docs/plan-phase-2.md, "Enrolling a device" and "Reporting"). Committed batches
+  // are applied right after each report and every minute; a failed apply is retried then.
+  const ingest = createProbeIngest({ rawDir: store.paths.rawDir, liveDir: store.paths.liveDir, dayOf: store.dayOf });
+  const applyProbes = () => store.queue(async () => ingest.apply()).catch((error) => console.warn(`[home-watch] applying probe reports failed: ${error.message}`));
+  const lanAddress = homeServerLan(gatewayAddress);
+  // What a probe measures, sent as data with every reply (a probe never runs code it's sent).
+  const probeSettings = () => ({
+    v: 1,
+    reportS: 60,
+    timeoutS: 2,
+    spikeMs: 100,
+    targets: { homeServer: lanAddress, internet: internet[0] || null },
+    intervalsS: { homeServer: 0.2, lanGateway: 1, internet: 1, wifi: 60 },
+    fingerprint: (({ router, mac, subnet } = {}) => (router ? { router, mac, subnet } : null))(topology.describe({ full: true }).fingerprint || {}),
+  });
+  const probes = {
+    authenticate: (token) => topology.authenticate(token),
+    enroll: async (body) => {
+      const result = await store.queue(async () => topology.enroll(body));
+      if (result.error) return result;
+      publishSoon();
+      return { ...result, settings: probeSettings() };
+    },
+    report: async ({ device, body, member, t1 }) => {
+      const result = await store.queue(async () => ingest.receive({ device, body, member, t1 }));
+      if (result.error) return { error: result.error, status: result.status };
+      applyProbes();
+      return { ack: result.ack, duplicate: result.duplicate, clock: ingest.issue(device, t1, Date.now() / 1000), settings: probeSettings() };
+    },
+  };
+  const server = createServer({ probe, state, api, suite, writes, reports, probes });
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
@@ -528,6 +627,7 @@ async function main() {
   }
   await collector.start();
   probe.start();
+  await applyProbes(); // whatever was committed but not applied before the last stop
 
   // Upkeep: due days closed every 10 minutes, due clip jobs every minute, a snapshot every hour and after any
   // day close. A failure is logged and retried next time.
@@ -545,6 +645,7 @@ async function main() {
   every(10 * 1000, 'the DNS probe', () => dnsProbe.runRound());
   every(30 * 1000, 'the Web probe', () => webProbe.runRound());
   every(30 * 1000, 'checking the default route', () => firstHop.checkRoute());
+  every(60 * 1000, 'applying probe reports', applyProbes);
   every(60 * 60 * 1000, 'finding the first hop', () => firstHop.discover('hourly'));
   track(firstHop.discover('start').catch((error) => console.warn(`[home-watch] finding the first hop failed: ${error.message}`)));
   const snapshot = every(60 * 60 * 1000, 'publishing a snapshot', () => publisher.publish());
@@ -577,4 +678,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { acquireLock, createServer, listen, listenTarget, parseDefaultGateway, probeTargets, storeConfig };
+module.exports = { acquireLock, createServer, homeServerLan, listen, listenTarget, parseDefaultGateway, probeTargets, storeConfig };
