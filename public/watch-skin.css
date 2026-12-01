@@ -173,6 +173,7 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 
 /* A room's history (tap a room): it takes the whole row, so the strips have the card's full width. */
 .room.is-open { grid-column: 1 / -1; }
+.rooms-empty { grid-column: 1 / -1; margin: 2px 2px 0; overflow-wrap: anywhere; }
 .room-more { margin-top: 4px; padding: 0 2px; min-height: 40px; font-size: 0.85rem; color: var(--accent); }
 .room-more:hover { color: var(--accent); text-decoration: underline; }
 .room-history { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-subtle); display: grid; gap: 10px; min-width: 0; }

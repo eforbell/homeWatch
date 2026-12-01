@@ -775,7 +775,7 @@
   });
 
   // ── Rooms ────────────────────────────────────────────────────────────────────────────────────────────
-  const ROOM_WORDS = { smooth: 'Smooth', spiky: 'Laggy Wi-Fi', internet: 'Slow internet', quiet: 'Quiet', few: 'Not enough data', empty: 'No probe' };
+  const ROOM_WORDS = { smooth: 'Good Wi-Fi', spiky: 'Laggy Wi-Fi', internet: 'Slow internet', quiet: 'Probe offline', few: 'Not enough data', empty: 'No probe' };
   const ROOM_TONES = { smooth: 'ok', spiky: 'warn', internet: 'warn', spiky_internet: 'bad', quiet: 'off', few: 'off', empty: 'off' };
   const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   // Measured long enough in the window to be judged (the server's rule: a Mac waking for a moment isn't).
@@ -812,7 +812,7 @@
     return laggy ? 'Laggy Wi-Fi' : 'Wi-Fi dropouts';
   }
   // The pills on a room card: one per trouble, so the room's own Wi-Fi and the house internet read apart
-  // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Smooth, Quiet, Not enough data, No probe).
+  // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Good Wi-Fi, Probe offline, Not enough data, No probe).
   function roomPills(room, body) {
     const worst = (room.status === 'spiky' || room.status === 'spiky_internet') ? worstOf(room, body) : null;
     const pills = [];
@@ -821,7 +821,9 @@
     if (pills.length) return pills;
     // The house internet is known whatever this room's probes did: a quiet room or one without enough data still
     // gets its pill when the internet stalled.
-    const own = { text: ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
+    // Good Wi-Fi, or a good connection when every probe judged here is on a cable.
+    const wiredOnly = room.status === 'smooth' && room.devices.filter((d) => judged(d, body)).every((d) => d.link === 'wired');
+    const own = { text: wiredOnly ? 'Good connection' : ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
     const stalled = (room.status === 'few' || room.status === 'quiet') && body.internet?.impairedS > 0;
     return stalled ? [own, { text: ROOM_WORDS.internet, tone: 'warn' }] : [own];
   }
@@ -885,13 +887,18 @@
     return node;
   }
 
+  // Rooms with something to show come first, as cards; rooms with no probe at all (none here, none living here)
+  // share one line at the end.
+  const bare = (room) => Boolean(room.id && room.status === 'empty' && !(room.elsewhere || []).length && !room.homed);
   function renderRooms(body) {
     const card = $('rooms-card');
     if (!body.ready || !body.rooms.length) { card.classList.add('hidden'); return; }
     card.classList.remove('hidden');
     // Rebuilding the cards would drop keyboard focus from a History button: put it back on the same room's.
     const focused = document.activeElement?.classList?.contains('room-more') ? document.activeElement.dataset.room : null;
-    $('rooms').replaceChildren(...body.rooms.map((room) => {
+    const shown = body.rooms.filter((room) => !bare(room));
+    const empty = body.rooms.filter(bare);
+    $('rooms').replaceChildren(...shown.map((room) => {
       const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
       const head = el('div', { class: 'room-head' });
       // A list, so a screen reader says the pills apart ("Laggy Wi-Fi", "Slow internet").
@@ -908,7 +915,8 @@
         list.append(...room.devices.map((d) => roomDevice(d, body)));
         node.append(list);
       }
-      if (room.id) {
+      // A history only where there's one to show: a probe lives here or is measuring here.
+      if (room.id && (room.devices.length || room.homed)) {
         const open = openRoom === room.id;
         const more = el('button', { type: 'button', class: 'btn-text room-more', 'data-room': room.id, 'aria-expanded': String(open), 'aria-controls': 'room-history' },
           open ? 'Hide the history' : `History, ${rangeWords()}`);
@@ -923,6 +931,11 @@
       }
       return node;
     }));
+    if (empty.length) {
+      const names = empty.map((room) => room.name).join(', ');
+      $('rooms').append(el('p', { class: 'fine rooms-empty' },
+        `No probe yet: ${names}.${me.canAddDevice ? ' Add one under Add a device.' : ''}`));
+    }
     if (focused) $('rooms').querySelector(`.room-more[data-room="${CSS.escape(focused)}"]`)?.focus();
   }
 
@@ -1070,8 +1083,8 @@
   async function refreshRooms() {
     try {
       lastRooms = await getJson('api/rooms');
-      // The open room was deleted: close it rather than keep asking for it.
-      if (openRoom && lastRooms.ready && !lastRooms.rooms.some((r) => r.id === openRoom)) { openRoom = null; historyNode = null; }
+      // The open room was deleted, or has no card any more: close it rather than keep asking for it.
+      if (openRoom && lastRooms.ready && !lastRooms.rooms.some((r) => r.id === openRoom && !bare(r))) { openRoom = null; historyNode = null; }
       renderRooms(lastRooms);
     } catch (error) {
       console.warn('Home Watch: refreshing the rooms failed; the next pass will try again.', error);
