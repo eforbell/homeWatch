@@ -373,7 +373,9 @@ A fresh offset is only right for the clock as it is now. If the device's clock j
 afterwards would misplace everything recorded before the jump. So:
 
 - The probe numbers its **clock epochs**: a new epoch starts whenever its wall clock and its monotonic clock
-  disagree by more than 1 s (a jump, a sleep with a clock change). Every minute summary, interval and exchange
+  disagree by more than 1 s (a jump, a sleep with a clock change), or sooner where the platform can see a step
+  directly (on macOS, any change in `kern.boottime`; see "Spike results: macOS"). Every minute summary, interval and exchange
+
   carries its epoch.
 - **An exchange that straddles a clock step is thrown away.** Each of the probe's two timestamps in an exchange
   (sending the report, receiving the reply) carries its epoch; if they differ, the exchange gives no offset. A
@@ -455,9 +457,14 @@ below are placeholders.
 - **A network change pauses measuring until home is verified again.** With the network name and access point ID
   redacted, the probe can't see "a different Wi-Fi network" directly. Joining any network, including another one
   that reuses the home's addresses, means the measured interface loses its address and gets one again (by DHCP).
-  So the **trigger** is a `route -n monitor` message for the measured interface: link down, or its address
-  removed or changed. That stops measuring at once. Roaming between the home's own access points keeps the
-  address, so it doesn't trigger, and isn't meant to.
+  So the **trigger** is any of these, and it stops measuring at once:
+  - a `route -n monitor` message for the measured interface: link down, or its address removed or changed;
+  - a `route -n monitor` message changing the interface's route to its router, or a different router in
+    `ipconfig getoption <interface> router` (read every 30 s): a DHCP renewal can change the router while the
+    interface keeps its address, subnet and link.
+
+  Roaming between the home's own access points keeps the address and the router, so it doesn't trigger, and
+  isn't meant to.
 
   **Resuming needs proof of a fresh router MAC, not a timer.** An ARP entry's timers track traffic, so they can't
   show that a mapping was looked up again, and a script can't flush the table. Instead the probe relies on the
