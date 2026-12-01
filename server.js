@@ -190,7 +190,9 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     }
   });
   function route(req, res) {
-    const { pathname, searchParams } = new URL(req.url, 'http://home-watch.invalid');
+    let url;
+    try { url = new URL(req.url, 'http://home-watch.invalid'); } catch { return sendJson(res, 400, { error: 'A malformed address.' }); }
+    const { pathname, searchParams } = url;
     if (probes && PROBE_PATH.test(pathname)) { handleProbe(req, res, pathname, { probes, state, suite }); return; }
     const who = suite ? suite.gate(req, res, pathname) : { local: true };
     if (!who) return;
@@ -373,6 +375,7 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
     const result = await probes.report({ device: device.id, kind: device.kind, token: auth[1], body, member, t1 });
     return sendJson(res, result.status || 200, result);
   } catch (error) {
+    if (res.headersSent) { res.destroy(); return undefined; } // nothing more can be said on this response
     if (error && error.status) {
       if (error.status === 413) res.setHeader('connection', 'close');
       return sendJson(res, error.status, { error: error.message });
@@ -427,6 +430,7 @@ async function handleWrite(req, res, pathname, who, writes) {
     }
     return sendJson(res, 404, { error: 'not found' });
   } catch (error) {
+    if (res.headersSent) { res.destroy(); return undefined; } // nothing more can be said on this response
     if (error && error.status) {
       if (error.status === 413) res.setHeader('connection', 'close');
       return sendJson(res, error.status, { error: error.message });

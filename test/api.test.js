@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('http');
 const { EventEmitter } = require('events');
 const fs = require('fs');
 const os = require('os');
@@ -114,6 +115,11 @@ test('a read that throws answers 500, and the server keeps serving', async () =>
   try {
     const res = await fetch(`${base}/api/status`);
     assert.equal(res.status, 500);
+    // A malformed address is the asker's mistake: 400, before anything else runs.
+    const bad = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: server.address().port, path: '//[' }, (r) => { r.resume(); resolve(r.statusCode); }).on('error', reject);
+    });
+    assert.equal(bad, 400);
     assert.doesNotMatch(await res.text(), /Invalid time value/, 'no internals in the answer');
     fail = false;
     assert.equal((await fetch(`${base}/api/status`)).status, 200);
