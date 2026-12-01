@@ -186,7 +186,7 @@ whether or not anyone is complaining. It's what turns "it was laggy last night" 
 | Target | Every | Why |
 |---|---|---|
 | The **home server's LAN address** | 0.2 s | The cleanest measure of the connection to the house: a wired server that always answers promptly. |
-| The **LAN gateway** (the device's own default gateway) | 1 s | The router as the game sees it. Routers answer pings slowly when busy, so this is context, not the verdict. |
+| The **LAN gateway** (the router of the interface being measured, not the system's default route, which a VPN may hold) | 1 s | The router as the game sees it. Routers answer pings slowly when busy, so this is context, not the verdict. |
 | **One internet target** (1.1.1.1) | 1 s | The whole path the game uses, shown **side by side** with the home server's own 1.1.1.1 readings for the same seconds. Not subtracted: the two paths queue and treat pings differently, so the difference isn't "this room's share". |
 | **The Wi-Fi link** | 60 s | Signal and noise, channel and band, link rate, and the access point's ID (BSSID) where the OS gives it. Any field the OS withholds is recorded as missing, never guessed. |
 
@@ -227,14 +227,14 @@ At home, a timeout is loss. Away from home, the probe must measure nothing. So "
 **independently of the targets being measured**: losing the home server's replies mustn't make the probe decide
 it's away, or it would hide exactly the outage it's there to record.
 
-- **The home network's fingerprint** is recorded at enrollment: the default gateway's address **and its MAC
+- **The home network's fingerprint** is recorded at enrollment: the measured interface's router: its address **and its MAC
   address** (from the ARP or neighbour table, which every OS lets a user read: `arp -n` on macOS, `ip neigh` on
   Linux, `Get-NetNeighbor` on Windows), and the interface's subnet.
-- **At home** means the current default gateway matches that address, MAC and subnet. Another network reusing the
+- **At home** means that interface's current router matches that address, MAC and subnet. Another network reusing the
   same private addresses won't share the router's MAC.
 - **Verifying needs the MAC; staying at home doesn't.** Home is verified when the probe starts and after any
-  **link or route change**: the interface going down or up, a new interface address or subnet, a new default
-  gateway address, or (where the OS shows it) joining a different Wi-Fi network. Between those, a verified home
+  **link or route change**: the interface going down or up, a new interface address or subnet, a new router
+  address on the interface, or (where the OS shows it) joining a different Wi-Fi network. Between those, a verified home
   state stays verified even if the gateway's neighbour entry goes missing or incomplete, which is exactly what
   happens when the router stops answering. So a router outage is recorded as loss, not as `unknown`.
 - After a link or route change the probe re-verifies. A different MAC means `away`, reported with no detail about
@@ -255,8 +255,8 @@ it's away, or it would hide exactly the outage it's there to record.
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Runs as | a `zsh` script under a **LaunchAgent** (the user's own, no admin) | a **PowerShell** script under a per-user **Task Scheduler** task (no admin) | a `bash` script under a **systemd user service** |
-| Pings with | `/sbin/ping` (unprivileged `-i 0.2` confirmed on macOS by the review) | .NET's built-in `Ping` class. Each instance allows one outstanding ping, so a target sent every 0.2 s with a 2 s timeout needs a **pool of 10**; the spike measures the cost, and the fallback is 1 s on Windows | `ping` (iputils, which allows 0.2 s unprivileged) |
-| Wi-Fi link from | `system_profiler SPAirPortDataType`; `ipconfig getsummary` | `netsh wlan show interfaces` | `iw dev <if> link` |
+| Pings with | `/sbin/ping -b <Wi-Fi interface> --apple-print-request --apple-time -i 0.2` (confirmed unprivileged under launchd; see "Spike results: macOS") | .NET's built-in `Ping` class. Each instance allows one outstanding ping, so a target sent every 0.2 s with a 2 s timeout needs a **pool of 10**; the spike measures the cost, and the fallback is 1 s on Windows | `ping` (iputils, which allows 0.2 s unprivileged) |
+| Wi-Fi link from | `system_profiler SPAirPortDataType` (`ipconfig getsummary` redacts what it adds) | `netsh wlan show interfaces` | `iw dev <if> link` |
 | Reports with | `curl` | `Invoke-RestMethod` | `curl` |
 | Visible as | "Home Watch probe" in System Settings → Login Items | "Home Watch probe" in Task Scheduler | `systemctl --user status home-watch-probe` |
 | Runs | while the user is logged in | while the user is logged in | while the user is logged in, or from boot with `--always-on` |
@@ -373,7 +373,9 @@ A fresh offset is only right for the clock as it is now. If the device's clock j
 afterwards would misplace everything recorded before the jump. So:
 
 - The probe numbers its **clock epochs**: a new epoch starts whenever its wall clock and its monotonic clock
-  disagree by more than 1 s (a jump, a sleep with a clock change). Every minute summary, interval and exchange
+  disagree by more than 1 s (a jump, a sleep with a clock change), or sooner where the platform can see a step
+  directly (on macOS, any change in `kern.boottime`; see "Spike results: macOS"). Every minute summary, interval and exchange
+
   carries its epoch.
 - **An exchange that straddles a clock step is thrown away.** Each of the probe's two timestamps in an exchange
   (sending the report, receiving the reply) carries its epoch; if they differ, the exchange gives no offset. A
@@ -406,7 +408,89 @@ In local mode the same two routes work with the code or token alone.
 The spike tests all of this **through the real ingress**: a tagged device, a kid's device, local mode, and a
 cross-origin page, for both the WebSocket upgrade and the probe routes.
 
+### Spike results: macOS
+
+Run on 2026-11-30 on a Mac on macOS 26.7 (Apple silicon), with Ethernet and Wi-Fi both on the home subnet and a
+VPN holding the default route. Each step ran twice: from a shell, and **under launchd** as a one-shot
+LaunchAgent in the user's own session, the way the probe will run. Both gave the same results. Addresses and names
+below are placeholders.
+
+| Question | Result |
+|---|---|
+| Unprivileged pings every 0.2 s | **Yes**, under launchd, with no prompt. |
+| Pinning pings to Wi-Fi | **Yes**: `ping -b <interface>`. **Required:** this Mac had Ethernet on the same subnet, so unpinned pings to the router left by cable. Over Ethernet the router answered in 3.2 ms on average (worst 6.7 ms); pinned to Wi-Fi, 10.4 ms on average with a 94 ms spike in 50 pings. |
+| Per-send and per-reply records | **Yes**: `--apple-print-request` prints a line for **every request actually sent** (`64 bytes to …: icmp_seq=N`), and `--apple-time` prefixes every line with the local time to the microsecond. ping's own `Request timeout` notices are **not** usable: the review found they appear only when the count of outstanding packets reaches a new high, so an unanswered packet can have none, and ping advances its sequence even when a send fails. Times are wall-clock with no date. |
+| Scheduling | ping's 0.2 s schedule is not reliable: the review saw a 1.45 s gap between consecutive sends on a busy machine. The ICMP sequence is 16 bits, so at 5 per second it wraps after about 3 h 38 min. |
+| Watching for network changes | **Yes, unprivileged:** `route -n monitor` streams the kernel's routing-socket messages (interface up and down, addresses added and removed, routes changed) as they happen. `ipconfig getpacket <interface>` shows the DHCP server and lease, which change when the Mac joins another network. |
+| Clock steps | `sysctl kern.boottime` is readable; the kernel moves it when the wall clock is stepped, so a change in it marks a step. (Not yet exercised: stepping the clock needs admin.) |
+| The router | **Read per interface**: `ipconfig getoption <interface> router`. **Not** from the default route: a VPN held it here (a `utun` interface), so "the default gateway" would have been the tunnel. |
+| The router's MAC | **Yes**: `arp -n <router>` lists it per interface (`ifscope`). macOS drops leading zeros in each byte, so the probe normalizes it before comparing. |
+| Wi-Fi details | From `system_profiler SPAirPortDataType`: PHY mode, **channel, band and width**, **signal and noise**, transmit rate and MCS index. It takes about 4 s, so once a minute is fine. |
+| Network name and access point ID | **Redacted** by both `system_profiler` and `ipconfig getsummary`, with no location permission to ask for from a script. On macOS the access point comes from the **channel and band** only, under the exactly-one rule above. |
+| Local Network permission | No prompt appeared, and pings to LAN addresses weren't blocked. Reports go to Home Watch's tailnet address, which isn't a local-network address. |
+| The internet target with a VPN up | Pinning to Wi-Fi reached the target outside the tunnel. Side by side with numenor, it's the Wi-Fi-pinned reading that matters. The probe also reports whether a VPN holds the default route, as context on the device's row. |
+
+**What changes in the design:**
+
+- The probe finds its Wi-Fi interface (`networksetup -listallhardwareports`) and pins every ping to it. A Mac
+  with no Wi-Fi interface active is a **wired** probe, pinned to its wired interface.
+- In "Measuring only at home", the router is **the measured interface's router**, read per
+  interface, not the system's default route. The fingerprint is that router's address, its MAC on that
+  interface, and that interface's subnet.
+- **Slots come from the probe, not from ping.** The probe keeps its own ledger of 0.2 s slots on a monotonic
+  timeline: wall time minus `kern.boottime`, i.e. time since boot, which a wall-clock step doesn't move. Each
+  confirmed send (an `--apple-print-request` line) is placed in the slot its time falls in. Then, per slot:
+  - **answered**: a reply for that send arrived within 2 s of the send;
+  - **timed out**: a confirmed send with no reply within 2 s; this is loss. A reply after that counts as late;
+  - **missed**: no confirmed send landed in the slot (ping stalled, or a send failed); not loss.
+
+  Jitter pairs and loss runs use adjacent **slots**, never adjacent ICMP sequence numbers, so a scheduling gap
+  can't hide a missed slot or join two replies across it.
+- **ping runs are short:** each run is restarted every hour, well inside the 16-bit sequence's wrap, and the
+  ledger maps each run's sequence numbers to its own sends.
+- **Clock steps:** the probe reads `kern.boottime` every second. The kernel changes it only when the wall clock
+  is **stepped** (gradual slewing leaves it alone), so **any** change in it is a step, however small: a 500 ms
+  step would otherwise make a 1.8 s reply look 2.3 s late. Outcomes are held until a `kern.boottime` reading
+  taken after the reply (or after the 2 s deadline) matches the one taken before the send. A send whose bracket
+  contains a step is counted **not measuring**, not loss or late, and a new clock epoch starts. The midnight
+  rollover of `--apple-time`'s date-less times is resolved against the ledger's own timeline.
+- **A network change pauses measuring until home is verified again.** With the network name and access point ID
+  redacted, the probe can't see "a different Wi-Fi network" directly. Joining any network, including another one
+  that reuses the home's addresses, means the measured interface loses its address and gets one again (by DHCP).
+  So the **trigger** is any of these, and it stops measuring at once:
+  - a `route -n monitor` message for the measured interface: link down, or its address removed or changed;
+  - a `route -n monitor` message changing the interface's route to its router, or a different router in
+    `ipconfig getoption <interface> router` (read every 30 s): a DHCP renewal can change the router while the
+    interface keeps its address, subnet and link.
+
+  Roaming between the home's own access points keeps the address and the router, so it doesn't trigger, and
+  isn't meant to.
+
+  **Resuming needs proof of a fresh router MAC, not a timer.** An ARP entry's timers track traffic, so they can't
+  show that a mapping was looked up again, and a script can't flush the table. Instead the probe relies on the
+  kernel discarding the interface's ARP entries along with its address, and checks that it did:
+  1. after the trigger, the router's entry on that interface must be seen **absent** (or with a different MAC);
+  2. then the probe pings the router once, pinned to the interface, and reads the new entry: that one was
+     resolved after the change, so its MAC is the network's;
+  3. it matches the fingerprint: `at home`. It doesn't: `away` (or `new_router`).
+
+  If the old entry is still there unchanged after an address change, the probe can't tell, and stays `unknown`
+  until it's seen absent. If the router doesn't answer, `unknown` too. Whether macOS discards the entries this way
+  is checked under the LaunchAgent in the probe slice, by turning Wi-Fi off and on, joining another network with
+  the same addresses (a phone hotspot set to the home's subnet), and renewing the DHCP lease; if it doesn't, a
+  re-joined probe stays `unknown`, and this rule is revisited before the probe ships.
+- **Always on, on a Mac:** a LaunchAgent runs only while its user is logged in. After a power cut, two separate
+  settings decide whether the probe comes back: **"Start up automatically after a power failure"** (Energy
+  settings) and **automatic login** (Users & Groups). **FileVault disables automatic login**, so on a
+  FileVault-protected Mac mini the probe waits at the unlock screen until someone logs in; Settings shows
+  "last heard from" so it's noticed. The MacBook Air must not sleep with its lid closed, or it reads Quiet while
+  closed. The installer explains all three and changes none of them.
+
+Still open for macOS: the installer's own path (download in the browser, Gatekeeper's view of a downloaded
+script, the Login Items notice), which is tested when the probe and installer exist.
+
 ## Rooms and access points
+
 
 Settings gains a **Home layout** panel (parents):
 
@@ -597,7 +681,7 @@ Kept to a few files each. Each PR gets a review before merge.
 | PR | Repo | What |
 |---|---|---|
 | 1 | homeWatch | This plan. |
-| 2 | homeWatch | **Spike, written up in this plan.** It settles the contracts before anything depends on them: (a) path eligibility: `tailscale status --json` as Home Watch's service user, matching a caller to its peer, telling direct-at-home from direct-from-outside and relayed; (b) the exact routes through the real ingress: WebSocket upgrade and probe routes, for a tagged device, a kid's device, local mode and a cross-origin page; both transports benchmarked; (c) on a Mac, a Windows 11 PC and a Linux laptop: send schedules at 0.2 s, Wi-Fi fields with and without location permission, under the real scheduler; each installer through the browser download with stock protection on; Local Network prompts. |
+| 2 | homeWatch | **Spike, written up in this plan.** The macOS part is done (see "Spike results: macOS"); the rest follows its platform. It settles the contracts before anything depends on them: (a) path eligibility: `tailscale status --json` as Home Watch's service user, matching a caller to its peer, telling direct-at-home from direct-from-outside and relayed; (b) the exact routes through the real ingress: WebSocket upgrade and probe routes, for a tagged device, a kid's device, local mode and a cross-origin page; both transports benchmarked; (c) on a Mac, a Windows 11 PC and a Linux laptop: send schedules at 0.2 s, Wi-Fi fields with and without location permission, under the real scheduler; each installer through the browser download with stock protection on; Local Network prompts. |
 | 3 | homeBase | The catalog's `websocket: true` flag and the conditional upgrade headers for that app's location. Needs the operator's OK. |
 | 4 | homeWatch | `lib/topology.js` with stable room ids, `live/devices.json`, the Home layout panel, `api/topology`, enrollment codes, `api/devices`, the fingerprint. |
 | 5 | homeWatch | **Check my connection:** the gated upgrade, server-timed echoes, path eligibility, the void rules, the provisional-then-final verdict, saved results. |
@@ -608,8 +692,16 @@ Kept to a few files each. Each PR gets a review before merge.
 | 10 | homeWatch | The Windows probe and installer, for the kids' PCs. |
 
 
-Check my connection (5) needs only 3 and 4. The second monitor (7) needs only 4 and 6, so it can move ahead of 5 if
-the operator wants the Spectrum evidence sooner.
+**The order being built:** the operator chose the Mac probe first, for a Mac mini and a MacBook Air that stay on
+and on Wi-Fi. So after the macOS spike: 4 (topology and enrollment), **the spike's ingress check for the probe
+routes** (a tagged device, a kid's device and local mode through the real ingress, which 6 depends on), 6
+(reporting), **9's macOS half**, then 8
+
+(the Rooms section), so two floors are measured and shown before anything else. Then 3 and 5 (Check my
+connection), 7 (the second monitor), the Linux half of 9, and 10 (Windows), each preceded by its part of the
+spike.
+
+Check my connection (5) needs only 3 and 4. The second monitor (7) needs only 4 and 6.
 
 ## How we'll know it works
 
