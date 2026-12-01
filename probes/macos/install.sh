@@ -103,7 +103,14 @@ PLIST
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
   # bootout returns before launchd has let go: wait (up to 10 s), or bootstrap fails.
   for i in {1..20}; do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
-  launchctl bootstrap "gui/$(id -u)" "$PLIST"
-  say "running; it shows in System Settings -> General -> Login Items as $LABEL"
-  say "for it to run unattended, see the notes on automatic login and sleep in Home Watch's Settings"
+  # From an SSH login macOS refuses ("125: Domain does not support specified action"): that session can't reach
+  # the desktop's. The agent is installed all the same, and launchd starts it at the next login on the screen.
+  if out=$(launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>&1); then
+    say "running; it shows in System Settings -> General -> Login Items as $LABEL"
+  else
+    say "installed, but macOS won't start it from this session (${out//$'\n'/ })"
+    say "that's usual over SSH: it starts by itself the next time you log in on this Mac's screen"
+    say "to start it now, while you're logged in on the screen:  sudo launchctl bootstrap gui/$(id -u) ${(q)PLIST}"
+  fi
+  say "for it to run unattended, see the notes on automatic login and sleep in the probe's README"
 fi
