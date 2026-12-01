@@ -580,10 +580,17 @@ async function main() {
   const ingest = createProbeIngest({ rawDir: store.paths.rawDir, liveDir: store.paths.liveDir, dayOf: store.dayOf });
   const applyProbes = () => store.queue(async () => ingest.apply()).catch((error) => console.warn(`[home-watch] applying probe reports failed: ${error.message}`));
   // The home server's LAN address, looked up again every minute (DHCP may move it), logged when it changes.
+  // It's only data in a reply, sent after a batch is committed, so it never throws: a bad HOME_SERVER_LAN stops the
+  // server at start (below), and a failed lookup later keeps the last known address.
   let lan = { address: undefined, at: 0 };
   const lanAddress = () => {
     if (Date.now() - lan.at < 60_000) return lan.address;
-    const address = homeServerLan(gatewayAddress);
+    let address;
+    try { address = homeServerLan(gatewayAddress); } catch (error) {
+      console.warn(`[home-watch] finding the home server's LAN address failed: ${error.message}`);
+      lan.at = Date.now();
+      return lan.address ?? null;
+    }
     if (address !== lan.address) {
       if (address) console.log(`[home-watch] probes measure the home server at its LAN address ${address}`);
       else console.warn('[home-watch] no LAN address on the gateway\'s subnet: probes have no home server to measure (set HOME_SERVER_LAN)');
@@ -601,6 +608,8 @@ async function main() {
     intervalsS: { homeServer: 0.2, lanGateway: 1, internet: 1, wifi: 60 },
     fingerprint: (({ router, mac, subnet } = {}) => (router ? { router, mac, subnet } : null))(topology.describe({ full: true }).fingerprint || {}),
   });
+  homeServerLan(gatewayAddress); // a bad HOME_SERVER_LAN refuses to start
+  lanAddress();
   const probes = {
     authenticate: (token) => topology.authenticate(token),
     enroll: async (body) => {
