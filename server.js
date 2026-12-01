@@ -23,6 +23,8 @@ const { ReportError, createReports } = require('./lib/report');
 const { createSettings } = require('./lib/settings');
 const { createTopology } = require('./lib/topology');
 const { createProbeIngest } = require('./lib/probe-ingest');
+const { WINDOW_S: ROOMS_WINDOW_S, roomsView } = require('./lib/rooms');
+const iv = require('./lib/intervals');
 const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
 const { createPingProbe } = require('./lib/ping-probe');
@@ -226,6 +228,10 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       return sendJson(res, 200, { ready: false, restoring: true });
     }
     if (api && pathname === '/api/status' && reading) return sendJson(res, 200, api.status());
+    // The Rooms section: everyone sees it (device names included, docs/plan-phase-2.md, "Decisions").
+    if (probes && probes.rooms && reading && pathname === '/api/rooms') {
+      return sendJson(res, 200, state.restoring ? { ready: false, restoring: true } : { ready: true, ...probes.rooms() });
+    }
     const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
     if (api && pathname === '/api/history' && reading) {
       const body = api.history({ from: num('from'), to: num('to') });
@@ -627,9 +633,25 @@ async function main() {
     intervalsS: { homeServer: 0.2, lanGateway: 1, internet: 1, wifi: 60 },
     fingerprint: (({ router, mac, subnet } = {}) => (router ? { router, mac, subnet } : null))(topology.describe({ full: true }).fingerprint || {}),
   });
+  // The Rooms section's view, built at most every 15 s however many pages ask (it reads the probe minute files).
+  let roomsCache = { at: 0, view: null };
+  const rooms = () => {
+    const at = Date.now() / 1000;
+    if (roomsCache.view && at - roomsCache.at < 15) return roomsCache.view;
+    const result = collector.latest();
+    const internetNow = result
+      ? { impaired: result.quorum.impaired, known: iv.subtract([[result.from, result.now]], result.quorum.unknown) }
+      : null;
+    const { intervalsS, spikeMs } = probeSettings();
+    const view = roomsView({ layout: topology.describe({ full: true }), minutes: ingest.minutes({ from: at - ROOMS_WINDOW_S, to: at }),
+      live: (id) => ingest.status(id), internet: internetNow, now: at, intervalsS, spikeMs });
+    roomsCache = { at, view };
+    return view;
+  };
   homeServerLan(gatewayAddress); // a bad HOME_SERVER_LAN refuses to start
   lanAddress();
   const probes = {
+    rooms,
     authenticate: (token) => topology.authenticate(token),
     enroll: async (body) => {
       const result = await store.queue(async () => topology.enroll(body));
