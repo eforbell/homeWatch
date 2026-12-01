@@ -444,17 +444,22 @@ below are placeholders.
 - In "Measuring only at home", the router is **the measured interface's router**, read per
   interface, not the system's default route. The fingerprint is that router's address, its MAC on that
   interface, and that interface's subnet.
-- **Slots come from the probe, not from ping.** The probe keeps its own ledger of 0.2 s slots on a monotonic
-  timeline: wall time minus `kern.boottime`, i.e. time since boot, which a wall-clock step doesn't move. Each
-  confirmed send (an `--apple-print-request` line) is placed in the slot its time falls in. Then, per slot:
+- **Slots come from the probe, not from ping.** The probe keeps its own ledger of slots: a run's first confirmed
+  send (an `--apple-print-request` line) takes the slot of its time since boot (wall time minus `kern.boottime`,
+  which a wall-clock step doesn't move), and each later send takes the next slot, unless the gap since the
+  previous send is over 1.5 intervals, when the slots in between are missed. (A fixed grid was tried first: macOS
+  `ping -i 0.2` actually sends every 0.2027 s or so, and a grid called that drift "missed", 5 or 6 slots a minute.)
+  Each slot is filed in the minute of its own time. Then, per slot:
   - **answered**: a reply for that send arrived within 2 s of the send;
   - **timed out**: a confirmed send with no reply within 2 s; this is loss. A reply after that counts as late;
   - **missed**: no confirmed send landed in the slot (ping stalled, or a send failed); not loss.
 
   Jitter pairs and loss runs use adjacent **slots**, never adjacent ICMP sequence numbers, so a scheduling gap
   can't hide a missed slot or join two replies across it.
-- **ping runs are short:** each run is restarted every hour, well inside the 16-bit sequence's wrap, and the
-  ledger maps each run's sequence numbers to its own sends.
+- **The sequence only pairs a reply with its send**, within the 2 s timeout. Two sends 65,536 apart (3 h 38 min
+  at 0.2 s) are never pending at once, so the 16-bit wrap doesn't matter and runs aren't rotated; a run ends only
+  at a clock step or a network change.
+
 - **Clock steps:** the probe reads `kern.boottime` every second. The kernel changes it only when the wall clock
   is **stepped** (gradual slewing leaves it alone), so **any** change in it is a step, however small: a 500 ms
   step would otherwise make a 1.8 s reply look 2.3 s late. Outcomes are held until a `kern.boottime` reading

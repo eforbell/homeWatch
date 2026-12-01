@@ -279,3 +279,23 @@ test('an unfinished minute, out-of-range expired records and unknown fields are 
   assert.match(invalid(report(5, [], { expired: [{ fromSeq: 3, toSeq: 5 }] })), /expired/, 'no later than this batch');
   assert.match(invalid(report(5, [], { expired: [{ fromSeq: 0, toSeq: 2 }] })), /expired/);
 });
+
+test('the probe files are served as plain text by name only', async () => {
+  const server = createServer({ probe: { health: () => ({ alive: true }) } });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const get = (p) => new Promise((resolve, reject) => {
+    http.get(`${base}${p}`, (res) => { let t = ''; res.on('data', (c) => { t += c; }); res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], text: t })); }).on('error', reject);
+  });
+  try {
+    const install = await get('/probe/macos/install.sh');
+    assert.equal(install.status, 200);
+    assert.match(install.type, /^text\/plain/);
+    assert.equal(install.text, fs.readFileSync(path.join(__dirname, '..', 'probes', 'macos', 'install.sh'), 'utf8'));
+    assert.equal((await get('/probe/macos/ledger.awk')).status, 200);
+    assert.equal((await get('/probe/macos/..%2f..%2fserver.js')).status, 404);
+    assert.equal((await get('/probe/linux/install.sh')).status, 404);
+  } finally {
+    server.close();
+  }
+});

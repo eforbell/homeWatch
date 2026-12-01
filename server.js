@@ -235,6 +235,16 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     if (api && reading && pathname === '/api/heatmap') return sendJson(res, 200, api.heatmap({ days: num('days') }));
     if (api && reading && pathname === '/api/incidents') return sendJson(res, 200, api.incidents({ days: num('days') }));
     if (reading && pathname === '/sovereign-fonts.css') return sendText(res, 200, 'text/css; charset=utf-8', fontsCss());
+    // The probes' scripts and installers (docs/plan-phase-2.md, "Install by download, then run"): plain text, the
+    // same files as the repo's probes/ folder, for anyone who can read Home Watch.
+    const probeFile = PROBE_FILE.exec(pathname);
+    if (reading && probeFile) {
+      let body;
+      try { body = fs.readFileSync(path.join(__dirname, 'probes', probeFile[1], probeFile[2])); } catch { return sendJson(res, 404, { error: 'not found' }); }
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache', 'content-length': body.length,
+        'x-content-type-options': 'nosniff', 'content-disposition': `inline; filename="${probeFile[2]}"` });
+      return res.end(body);
+    }
     if (reading && !pathname.startsWith('/api/')) {
       const file = staticFile(pathname);
       if (file) return sendFile(res, file);
@@ -293,7 +303,16 @@ function acquireLock(lockPath, pid = process.pid) {
 
 const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
 const PROBE_PATH = /^\/api\/probe\/(enroll|report)$/;
+const PROBE_FILE = /^\/probe\/(macos)\/(install\.sh|uninstall\.sh|home-watch-probe|ledger\.awk)$/;
 const PROBE_BODY_LIMIT = 256 * 1024;
+// Wall time with sub-millisecond precision, for the clock exchange (Date.now() rounds to whole milliseconds). The
+// precise clock is anchored at start and never jumps, so once the system clock is stepped (chrony correcting it at
+// boot, say) it no longer agrees: then the system clock wins, as everywhere else in Home Watch.
+function preciseNow() {
+  const precise = (performance.timeOrigin + performance.now()) / 1000;
+  const wall = Date.now() / 1000;
+  return Math.abs(precise - wall) < 0.002 ? precise : wall;
+}
 
 // The machine routes: a probe (or the second monitor) enrolling with a one-time code, and reporting with its device
 // token. Not for browsers: no Origin (a browser always sends one on a POST), no navigation, JSON with a Bearer token
@@ -309,7 +328,7 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
       return sendJson(res, 403, { error: "This address is for Home Watch's probes, not browsers.", code: 'not_for_browsers' });
     }
     if (state.restoring) return sendJson(res, 503, { error: 'Home Watch is restoring a backup; try again in a minute.', code: 'restoring' });
-    const t1 = Date.now() / 1000;
+    const t1 = preciseNow();
     const member = suite && suite.tailnet ? (suite.identity.identify(req.headers).member?.name ?? null) : null;
     if (pathname === '/api/probe/enroll') {
       const cutoff = t1 - 600;
@@ -625,7 +644,7 @@ async function main() {
         : { error: 'Unknown or removed device; enroll it again.', status: 401 }));
       if (result.error) return { error: result.error, status: result.status, code: result.code };
       applyProbes();
-      return { ack: result.ack, duplicate: result.duplicate, clock: ingest.issue(device, t1, Date.now() / 1000), settings: probeSettings() };
+      return { ack: result.ack, duplicate: result.duplicate, clock: ingest.issue(device, t1, preciseNow()), settings: probeSettings() };
     },
   };
   const server = createServer({ probe, state, api, suite, writes, reports, probes });
