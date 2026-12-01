@@ -442,7 +442,6 @@
     if (del) del.setAttribute('aria-label', `Remove ${roomName(i)}`);
   }
 
-  let pickedRoom = null; // the new device's room (the room itself, so removing an earlier one doesn't move it)
   function renderLayout() {
     $('rooms-edit').replaceChildren(...layout.rooms.map((r, i) => {
       const row = el('div', { class: 'layout-row' });
@@ -491,23 +490,18 @@
         del.addEventListener('click', async () => {
           if (!window.confirm(`Remove ${d.name}? It stops reporting at once; its history stays.`)) return;
           del.disabled = true;
-          try { await sendJson('DELETE', `api/devices/${encodeURIComponent(d.id)}`); await refreshDevices(); } catch (error) { say('device-msg', error.message, true); del.disabled = false; }
+          try { await sendJson('DELETE', `api/devices/${encodeURIComponent(d.id)}`); await refreshDevices(); } catch (error) { say('layout-msg', error.message, true); del.disabled = false; }
         });
         row.append(del);
       }
-      const bits = [d.kind === 'monitor' ? 'Second monitor' : 'Room probe', PLATFORMS[d.platform] || '', d.enrolledAt ? `added ${when(d.enrolledAt)}` : ''];
+      const bits = [d.kind === 'monitor' ? 'Second monitor' : 'Room probe', PLATFORMS[d.platform] || '', d.enrolledAt ? `added ${when(d.enrolledAt)}${d.addedBy ? ` by ${d.addedBy}` : ''}` : ''];
       const meta = el('span', { class: 'meta' }, `${bits.filter(Boolean).join(' · ')} · `);
       meta.append(el('span', { class: `status-${d.status}` }, STATUS[d.status] || d.status));
       if (d.restored) meta.append(document.createTextNode(' · restored from a backup: name it and pick its room'));
       row.append(meta);
       return row;
     }));
-    if (!layout.devices.length) $('devices-list').append(el('p', { class: 'fine' }, 'No devices yet. Add one below.'));
-
-    const deviceRoom = roomSelect(pickedRoom ? layout.rooms.indexOf(pickedRoom) : -1, { none: 'Pick later' });
-    deviceRoom.id = 'device-room';
-    deviceRoom.addEventListener('change', () => { pickedRoom = deviceRoom.value === '' ? null : layout.rooms[Number(deviceRoom.value)]; });
-    $('device-room').replaceWith(deviceRoom);
+    if (!layout.devices.length) $('devices-list').append(el('p', { class: 'fine' }, 'No devices yet. Add one under Add a device.'));
 
     const fp = layout.fingerprint;
     $('fingerprint').textContent = fp
@@ -528,8 +522,8 @@
         channelsText: (a.channels || []).map((c) => `${c.channel}/${c.band}`).join(', '), bssidsText: (a.bssids || []).join(', ') })),
       devices: body.devices.map((d) => ({ ...d, room: roomOf(d.homeRoomId), changed: false })),
     };
-    pickedRoom = pickedRoom?.id ? layout.rooms.find((r) => r.id === pickedRoom.id) || null : null;
     renderLayout();
+    renderDeviceRooms(body.rooms);
   }
 
   async function loadLayout() {
@@ -637,23 +631,31 @@
     if (kind !== 'room' || platform !== 'macos' || !url) return null;
     return [`curl -fsSLO '${url}/probe/macos/install.sh'`, 'less install.sh', `zsh install.sh '${url}' ${code}`].join('\n');
   }
+  // ── Add a device (anyone in the household: a kid adds their own computer) ──────────────────────────
+  // The room menu lists saved rooms only, by id. A parent's saved layout refreshes it.
+  function renderDeviceRooms(rooms) {
+    const select = $('device-room');
+    const picked = select.value;
+    select.replaceChildren(el('option', { value: '' }, 'Pick later'), ...rooms.map((r) => el('option', { value: r.id }, r.name)));
+    if (rooms.some((r) => r.id === picked)) select.value = picked;
+  }
+  async function loadDeviceRooms() {
+    try { renderDeviceRooms((await getJson('api/topology')).rooms); } catch { /* "Pick later" still works */ }
+  }
   let codeTimer = null;
   $('device-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!layout) return;
-    const roomIndex = $('device-room').value === '' ? -1 : Number($('device-room').value);
-    if (roomIndex >= 0 && !layout.rooms[roomIndex].id) { say('device-msg', 'Save the new room first, then add the device.', true); return; }
     const kind = $('device-kind').value;
     const platform = $('device-platform').value;
     const submit = $('device-form').querySelector('button[type=submit]');
     submit.disabled = true;
     try {
       const made = await sendJson('POST', 'api/devices/code', { kind, name: $('device-name').value, platform,
-        homeRoomId: roomIndex >= 0 ? layout.rooms[roomIndex].id : null });
+        homeRoomId: $('device-room').value || null });
       const steps = installSteps(kind, platform, made.code);
       const box = el('div', { class: 'device-code' });
       box.append(el('div', {}, `Code for ${made.name}:`), el('div', { class: 'code' }, made.code),
-        el('div', { class: 'fine' }, `Works once, until ${clock(made.expiresAt)}. The device appears below once it's enrolled.`));
+        el('div', { class: 'fine' }, `Works once, until ${clock(made.expiresAt)}. Once it's installed, it shows under Rooms.`));
       if (steps) box.append(el('div', { class: 'fine' }, 'On that Mac, in Terminal (read install.sh before running it):'), el('pre', {}, steps));
       else if (kind === 'room' && platform === 'macos') box.append(el('div', { class: 'fine' }, 'Open Home Watch at its https address to see the install commands (this address can\'t be used by the installer).'));
       $('device-code').replaceChildren(box);
@@ -661,7 +663,12 @@
       $('device-name').value = '';
       // Watch for it to enroll (every 10 s while the code lasts).
       clearInterval(codeTimer);
-      codeTimer = setInterval(() => { if (Date.now() / 1000 > made.expiresAt) clearInterval(codeTimer); else refreshDevices(); }, 10000);
+      codeTimer = setInterval(() => {
+        if (Date.now() / 1000 > made.expiresAt) { clearInterval(codeTimer); return; }
+        if (document.hidden) return;
+        if (layout) refreshDevices();
+        refreshRooms();
+      }, 10000);
     } catch (error) { say('device-msg', error.message, true); } finally { submit.disabled = false; }
   });
   // Coming back from the Mac where the probe was installed: pick up the new device.
@@ -743,6 +750,8 @@
     $('note-form').classList.toggle('hidden', !me.canWrite);
     $('settings-card').classList.toggle('hidden', !me.canWrite);
     $('layout-card').classList.toggle('hidden', !me.canWrite);
+    $('add-device-card').classList.toggle('hidden', !me.canAddDevice);
+    if (me.canAddDevice && !me.canWrite) loadDeviceRooms(); // a parent's loadLayout fills the menu
     if (me.canWrite) {
       $('note-at').value = localInputValue(Date.now() / 1000);
       loadSettings();
@@ -799,7 +808,7 @@
       case 'internet': return `The connection to the house was steady, but ${stalled}.`;
       case 'spiky_internet': return `Both: a spiky connection to the house${who} (${why}), and ${stalled}.`;
       case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
-      default: return me.canWrite ? 'No probe in this room yet: add one under Rooms and devices.' : 'No probe in this room yet.';
+      default: return me.canAddDevice ? 'No probe in this room yet: add one under Add a device.' : 'No probe in this room yet.';
     }
   }
 

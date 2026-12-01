@@ -153,7 +153,7 @@ function send(base, method, p, headers = {}, body) {
   });
 }
 
-test('routes: everyone reads the layout; only a parent edits it, makes codes and removes devices', async () => {
+test('routes: everyone reads the layout and can add a room probe; only a parent edits it, adds a monitor and removes devices', async () => {
   const ORIGIN = 'https://smith-home.example-tailnet.ts.net';
   const env = { SOVEREIGN_AUTH_MODE: 'tailnet', SOVEREIGN_LISTEN: 'unix:/run/sovereign-apps/home-watch/app.sock', SOVEREIGN_HOMEBASE_UID: '998', APP_PUBLIC_URL: `${ORIGIN}/watch/` };
   const members = [{ userId: 'u-p', memberId: 'm_p', login: 'p@example.com', name: 'Parent' }, { userId: 'u-k', memberId: 'm_k', login: 'k@example.com', name: 'Kid', role: 'kid' }]
@@ -166,7 +166,7 @@ test('routes: everyone reads the layout; only a parent edits it, makes codes and
   const writes = {
     topology: ({ full }) => topo.describe({ full }),
     updateTopology: async (body) => topo.update(body),
-    deviceCode: async (body) => topo.createCode(body),
+    deviceCode: async (body, who) => topo.createCode(body, who),
     removeDevice: async (id) => topo.remove(id),
   };
   const server = createServer({ probe: { health: () => ({ alive: true }) }, suite: createSuiteIdentity(env, { reader }), writes });
@@ -183,10 +183,35 @@ test('routes: everyone reads the layout; only a parent edits it, makes codes and
     assert.equal('bssids' in forKid.accessPoints[0], false, 'kids see names, not radio ids');
     assert.deepEqual((await call('GET', '/api/topology', parent)).json().accessPoints[0].bssids, ['02:00:5e:10:00:02']);
 
-    assert.equal((await call('POST', '/api/devices/code', kid, { kind: 'room', name: 'x', platform: 'macos' })).status, 403);
+    // A parent's probe first: it sets the home network (a member's code never does).
     const made = await call('POST', '/api/devices/code', parent, { kind: 'room', name: 'Mac mini', platform: 'macos' });
     assert.equal(made.status, 201);
     const { id } = topo.enroll({ code: made.json().code, fingerprint: HOME });
+
+    // A kid can add their own computer as a room probe, but not a second monitor, and can't remove anything.
+    const kidCode = await call('POST', '/api/devices/code', kid, { kind: 'room', name: "Sam's Mac", platform: 'macos', homeRoomId: saved.json().topology.rooms[0].id });
+    assert.equal(kidCode.status, 201);
+    const sams = topo.enroll({ code: kidCode.json().code, fingerprint: HOME });
+    assert.equal(topo.describe().devices.find((d) => d.id === sams.id).name, "Sam's Mac");
+    assert.equal((await call('GET', '/api/me', kid)).json().canAddDevice, true, 'anyone can add their own computer');
+    assert.equal(topo.describe({ full: true }).devices.find((d) => d.id === sams.id).addedBy, 'Kid');
+    assert.equal('addedBy' in topo.describe().devices[0], false, 'who added it is for parents');
+    const room = { kind: 'room', name: 'x', platform: 'macos' };
+    assert.equal((await call('POST', '/api/devices/code', { ...kid, origin: 'https://evil.example' }, room)).status, 403, 'own origin only, for kids too');
+    assert.equal((await call('PUT', '/api/devices/code', kid, room)).status, 403, 'POST only');
+    assert.equal((await call('POST', '/api/devices/code/', kid, room)).status, 403, 'that exact path only');
+    for (const body of [null, [], { kind: 'Room', name: 'x', platform: 'macos' }]) {
+      assert.equal((await call('POST', '/api/devices/code', kid, body)).status, 403, JSON.stringify(body));
+    }
+    // Two codes waiting at a time per member; a parent isn't capped.
+    assert.equal((await call('POST', '/api/devices/code', kid, room)).status, 201);
+    assert.equal((await call('POST', '/api/devices/code', kid, room)).status, 201);
+    assert.match((await call('POST', '/api/devices/code', kid, room)).json().error, /2 codes waiting/);
+    const monitor = await call('POST', '/api/devices/code', kid, { kind: 'monitor', name: 'x', platform: 'linux' });
+    assert.equal(monitor.status, 403);
+    assert.equal(monitor.json().code, 'parent_only');
+    assert.equal((await call('POST', '/api/devices/code', kid, {})).status, 403, 'no kind, no code');
+    assert.equal((await call('DELETE', `/api/devices/${sams.id}`, kid)).status, 403);
     assert.equal((await call('DELETE', `/api/devices/${id}`, kid)).status, 403);
     assert.equal((await call('DELETE', `/api/devices/${id}`, parent)).status, 200);
     assert.equal((await call('DELETE', '/api/devices/abcdefabcdef', parent)).status, 404);
@@ -279,7 +304,7 @@ test('local mode: read-only without ADMIN_TOKEN; with it, the full layout and th
     topology: ({ full }) => topo.describe({ full }),
     updateTopology: async (body) => topo.update(body),
     setFingerprint: async (body) => topo.setFingerprint(body),
-    deviceCode: async (body) => topo.createCode(body),
+    deviceCode: async (body, who) => topo.createCode(body, who),
     removeDevice: async (id) => topo.remove(id),
   };
   const run = async (fn) => {
@@ -315,4 +340,14 @@ test('fingerprint subnets compare as networks; a router outside its subnet is re
   const { topo } = make();
   assert.equal(topo.update({ revision: '0', rooms: [{ name: 'Main\tfloor' }] }).topology.rooms[0].name, 'Main floor');
   assert.match(topo.update({ revision: topo.describe().revision, rooms: [{ name: 'Den​' }] }).error, /needs a name/, 'no zero-width characters');
+});
+
+test("a member's code can't set the home network; a parent's can, and then the member's works", () => {
+  const { topo } = make();
+  const kids = topo.createCode({ kind: 'room', name: "Sam's Mac", platform: 'macos' }, { by: 'Sam', member: 'm_k' });
+  assert.equal(topo.enroll({ code: kids.code, fingerprint: HOME }).code, 'needs_home');
+  assert.equal(topo.createCode({ kind: 'monitor', name: 'x', platform: 'home-watch' }, { member: 'm_k' }).code, 'parent_only');
+  topo.enroll({ code: topo.createCode({ kind: 'room', name: 'Mac mini', platform: 'macos' }, { by: 'Parent' }).code, fingerprint: HOME });
+  const { id } = topo.enroll({ code: kids.code, fingerprint: HOME });
+  assert.equal(topo.describe({ full: true }).devices.find((d) => d.id === id).addedBy, 'Sam', 'the same code works once the home is set');
 });

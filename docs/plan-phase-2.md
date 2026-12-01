@@ -32,11 +32,11 @@ can see them. Home Watch stays the one dashboard everyone can open.
 | Names | **Probes** for the small programs on household devices; **Home Watch** for the server. **Check my connection** for the in-browser test. The erebor instance is the **second monitor**. |
 | Two tiers | **Tier 1: Check my connection**, a browser page, nothing to install. **Tier 2: background probes**, using only tools each operating system already ships. The check comes first among the room features: it's useful the day it ships and works on every device, phones and iPads included. |
 | How probes talk to Home Watch | **They push; Home Watch never connects to a device.** Outbound HTTPS over the tailnet, a batch every 60 s. A device that listens for connections would trigger firewall prompts and look like a backdoor. |
-| Who counts as a device | Each probe **enrolls once** with a one-time code a parent creates, then reports with its own device token. The erebor second monitor enrolls the same way, with a code of kind `monitor`. |
-| Topology | **Rooms, access points and devices are set up by a parent** in Settings. A measurement belongs to the room of the access point the device is on when that's known, otherwise to the device's home room. Either way it's an estimate of where the device is, and the page says "near" rather than "in". |
+| Who counts as a device | Each probe **enrolls once** with a one-time code (anyone in the household can get one for a room probe; a second monitor's is a parent's), then reports with its own device token. The erebor second monitor enrolls the same way, with a code of kind `monitor`. |
+| Topology | **Rooms and access points are set up by a parent** in Settings; anyone can add a room probe, and a parent names, moves or removes devices. A measurement belongs to the room of the access point the device is on when that's known, otherwise to the device's home room. Either way it's an estimate of where the device is, and the page says "near" rather than "in". |
 | What a probe may do | Measure network timing and read the Wi-Fi link (signal, channel, rate, access point where the OS allows). Nothing else: no process lists, no browsing, nothing about what's being played. See "Not looking like malware." |
 | Updates | **No self-update.** A probe never downloads or runs code it wasn't installed with. Home Watch can change its settings (as data), and shows when a probe is out of date; a parent re-runs the installer. |
-| Who sees rooms | **Everyone in the household**, like the rest of the page. Device names are chosen by a parent and visible to everyone. Only parents change topology, enroll or remove devices. |
+| Who sees rooms | **Everyone in the household**, like the rest of the page. Device names are chosen by whoever adds the device (a parent can rename it) and visible to everyone. Only parents change topology or remove devices; anyone can add a room probe, so a kid can add their own computer without waiting for a parent. |
 | The household answer | **Unchanged.** The plain-language banner at the top stays about the internet. Rooms get their own section and their own words. |
 | Reports for Spectrum | **Rooms stay out of the PDF.** In-home Wi-Fi isn't Spectrum's business. The PDF gains one thing: whether the second monitor saw each incident too. |
 | Device credentials and backups | **Credentials are never backed up.** Token digests live outside the published snapshot, so restoring an old backup can't bring back a removed device. A restore onto a new machine means re-enrolling devices. |
@@ -331,7 +331,8 @@ what to do if a step fails.
 
 ### Enrolling a device
 
-1. A parent opens **Settings → Devices → Add a device**, picks the kind (room probe, or second monitor), the
+1. Someone opens **Add a device** (its own card, for everyone: a kid adds their own computer; only a parent can
+   pick a second monitor), picks the kind (room probe, or second monitor), the
    platform and the device's home room, and gives it a name ("Sam's PC").
 2. Home Watch shows a **one-time code** (valid 15 minutes, kept only in memory, so a restart or a restore discards
    any outstanding code) and the steps for that platform.
@@ -408,7 +409,9 @@ machine routes are a third class:
 - **No browser can use them by accident.** They accept only `Authorization: Bearer` (or the enrollment code) with
   `Content-Type: application/json`. A browser can't send that header or content type to another origin without a
   CORS preflight, and Home Watch grants no CORS.
-- Device management stays a **parent** write, through phase 1's same-origin JSON guard.
+- Device management stays a **parent** write, through phase 1's same-origin JSON guard, except a code for a room
+  probe, which any member may get (same guard): at most 2 outstanding at a time per member, recorded as the device's
+  `addedBy`, and never the code that sets the home network (a parent adds the first probe).
 
 In local mode the same two routes work with the code or token alone.
 
