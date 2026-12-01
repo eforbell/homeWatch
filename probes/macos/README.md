@@ -37,6 +37,8 @@ Home Watch once a minute, so a room's lag shows up on Home Watch's page next to 
 installer says so). It starts by itself at the next login on the Mac's screen; to start it now while someone is
 logged in there, run the `sudo launchctl bootstrap …` line the installer prints. Check it with
 `launchctl print gui/$(id -u)/home-watch-probe | grep state` (on the screen) or `tail` the probe's `probe.log`.
+The `sudo` lines need an admin account; on a standard account, an admin runs them with that account's user id
+(`id -u <name>`) in place of `$(id -u)`. Reinstalling over SSH while the probe runs is refused until it's stopped.
 
 Everything lives in `~/Library/Application Support/HomeWatchProbe`, readable only by you: the scripts, the device
 token, the settings, a queue of unsent minutes, and a small log (`probe.log`).

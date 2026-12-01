@@ -57,6 +57,12 @@ for o in $m; do for (( i = 7; i >= 0; i-- )); do (( (o >> i) & 1 )) && (( bits +
 subnet="$(( a[1] & m[1] )).$(( a[2] & m[2] )).$(( a[3] & m[3] )).$(( a[4] & m[4] ))/$bits"
 say "measuring $iface ($link); router $router"
 
+# Over SSH, launchctl can't stop a probe already running in the desktop's session: the old one would carry on under
+# the old device. Say so before anything is downloaded or the code used up.
+if (( launchd )) && [[ -n ${SSH_CONNECTION-} ]] && pgrep -u "$(id -u)" -f "$DIR/home-watch-probe" >/dev/null 2>&1; then
+  fail "a probe is already running here and an SSH session can't stop it: run  sudo launchctl bootout gui/$(id -u)/$LABEL  then this again"
+fi
+
 mkdir -p "$DIR"; chmod 700 "$DIR"
 # 2. The probe's files, from the same Home Watch (first, so a failed download doesn't use up the code).
 for f in home-watch-probe ledger.awk uninstall.sh; do
@@ -107,10 +113,12 @@ PLIST
   # the desktop's. The agent is installed all the same, and launchd starts it at the next login on the screen.
   if out=$(launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>&1); then
     say "running; it shows in System Settings -> General -> Login Items as $LABEL"
+  elif [[ -z ${SSH_CONNECTION-} && $out != *'125:'* ]]; then
+    fail "enrolled and installed, but starting it failed: $out"
   else
     say "installed, but macOS won't start it from this session (${out//$'\n'/ })"
     say "that's usual over SSH: it starts by itself the next time you log in on this Mac's screen"
     say "to start it now, while you're logged in on the screen:  sudo launchctl bootstrap gui/$(id -u) ${(q)PLIST}"
   fi
-  say "for it to run unattended, see the notes on automatic login and sleep in the probe's README"
+  say "for it to run unattended, see the notes on automatic login and sleep in probes/macos/README.md (Home Watch's repo)"
 fi
