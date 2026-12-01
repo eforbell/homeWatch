@@ -808,10 +808,8 @@
   function troubleWords(d, body) {
     const h = d.house;
     const laggy = h.spikeShare >= body.clean.spikeShare || (h.jitterMs != null && h.jitterMs >= body.clean.jitterMs);
-    const wired = d.link === 'wired';
-    const what = laggy ? 'Laggy' : (wired ? 'Dropouts on the' : 'Wi-Fi');
-    if (wired) return laggy ? 'Laggy connection' : 'Connection dropouts';
-    return laggy ? 'Laggy Wi-Fi' : `${what} dropouts`;
+    if (d.link === 'wired') return laggy ? 'Laggy connection' : 'Connection dropouts';
+    return laggy ? 'Laggy Wi-Fi' : 'Wi-Fi dropouts';
   }
   // The pills on a room card: one per trouble, so the room's own Wi-Fi and the house internet read apart
   // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Smooth, Quiet, Not enough data, No probe).
@@ -820,7 +818,12 @@
     const pills = [];
     if (room.status === 'spiky' || room.status === 'spiky_internet') pills.push({ text: worst ? troubleWords(worst, body) : ROOM_WORDS.spiky, tone: 'warn' });
     if (room.status === 'internet' || room.status === 'spiky_internet') pills.push({ text: ROOM_WORDS.internet, tone: 'warn' });
-    return pills.length ? pills : [{ text: ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' }];
+    if (pills.length) return pills;
+    // The house internet is known whatever this room's probes did: a quiet room or one without enough data still
+    // gets its pill when the internet stalled.
+    const own = { text: ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
+    const stalled = (room.status === 'few' || room.status === 'quiet') && body.internet?.impairedS > 0;
+    return stalled ? [own, { text: ROOM_WORDS.internet, tone: 'warn' }] : [own];
   }
 
   function roomSentence(room, body) {
@@ -830,15 +833,15 @@
     const worst = worstOf(room, body);
     const why = worst ? troubles(worst.house, body).join('; ') : '';
     const who = worst && room.devices.filter((d) => judged(d, body)).length > 1 ? ` on ${worst.name}` : '';
-    const wifi = worst ? troubleWords(worst, body) : '';
+    const wifi = worst ? troubleWords(worst, body) : ROOM_WORDS.spiky;
     const few = room.devices.filter((d) => d.reporting && d.house);
     switch (room.status) {
       case 'smooth': return 'Steady connection to the house.';
-      case 'spiky': return `${wifi}${who}: ${why}${steadyInternet}.`;
+      case 'spiky': return `${wifi}${who}${why ? `: ${why}` : ''}${steadyInternet}.`;
       case 'internet': return `The connection to the house was steady, but ${stalled}.`;
       // Two troubles, two pills, two sentences: the room's Wi-Fi, then the house internet.
-      case 'spiky_internet': return `${wifi}${who}: ${why}. Separately, ${stalled}.`;
-      case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
+      case 'spiky_internet': return `${wifi}${who}${why ? `: ${why}` : ''}. Separately, ${stalled}.`;
+      case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away)${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
       // Why it measured so little isn't known (asleep, just woken, or off the network part of the time): not guessed.
       case 'few': return `In the last ${secs(body.windowS)}, ${few.map((d) => `${d.name} measured for only ${plural(d.house.minutes, 'minute')}`).join(' and ')}: `
         + `not enough to judge${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
@@ -891,8 +894,9 @@
     $('rooms').replaceChildren(...body.rooms.map((room) => {
       const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
       const head = el('div', { class: 'room-head' });
-      const pills = el('div', { class: 'room-pills' });
-      pills.append(...roomPills(room, body).map((p) => el('span', { class: `room-word is-${p.tone}` }, p.text)));
+      // A list, so a screen reader says the pills apart ("Laggy Wi-Fi", "Slow internet").
+      const pills = el('div', { class: 'room-pills', role: 'list', 'aria-label': 'Status' });
+      pills.append(...roomPills(room, body).map((p) => el('span', { class: `room-word is-${p.tone}`, role: 'listitem' }, p.text)));
       head.append(el('h3', { class: 'room-name' }, room.name ?? 'No room set'), pills);
       node.append(head, el('p', { class: 'room-sentence' }, roomSentence(room, body)));
       // The room's own totals only when they add up more than one device (otherwise the device line says it).
