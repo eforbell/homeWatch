@@ -255,7 +255,7 @@ it's away, or it would hide exactly the outage it's there to record.
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Runs as | a `zsh` script under a **LaunchAgent** (the user's own, no admin) | a **PowerShell** script under a per-user **Task Scheduler** task (no admin) | a `bash` script under a **systemd user service** |
-| Pings with | `/sbin/ping -b <Wi-Fi interface> --apple-time -i 0.2` (confirmed unprivileged under launchd; see "Spike results: macOS") | .NET's built-in `Ping` class. Each instance allows one outstanding ping, so a target sent every 0.2 s with a 2 s timeout needs a **pool of 10**; the spike measures the cost, and the fallback is 1 s on Windows | `ping` (iputils, which allows 0.2 s unprivileged) |
+| Pings with | `/sbin/ping -b <Wi-Fi interface> --apple-print-request --apple-time -i 0.2` (confirmed unprivileged under launchd; see "Spike results: macOS") | .NET's built-in `Ping` class. Each instance allows one outstanding ping, so a target sent every 0.2 s with a 2 s timeout needs a **pool of 10**; the spike measures the cost, and the fallback is 1 s on Windows | `ping` (iputils, which allows 0.2 s unprivileged) |
 | Wi-Fi link from | `system_profiler SPAirPortDataType` (`ipconfig getsummary` redacts what it adds) | `netsh wlan show interfaces` | `iw dev <if> link` |
 | Reports with | `curl` | `Invoke-RestMethod` | `curl` |
 | Visible as | "Home Watch probe" in System Settings → Login Items | "Home Watch probe" in Task Scheduler | `systemctl --user status home-watch-probe` |
@@ -446,26 +446,32 @@ below are placeholders.
   can't hide a missed slot or join two replies across it.
 - **ping runs are short:** each run is restarted every hour, well inside the 16-bit sequence's wrap, and the
   ledger maps each run's sequence numbers to its own sends.
-- **Clock steps:** the probe reads `kern.boottime` every few seconds. A change of more than 1 s is a step: a new
-  clock epoch starts, and sends still awaiting a reply across the step are counted **not measuring**, not loss or
-  late, since their times can't be trusted. The midnight rollover of `--apple-time`'s date-less times is
-  resolved against the ledger's own timeline.
+- **Clock steps:** the probe reads `kern.boottime` every second. The kernel changes it only when the wall clock
+  is **stepped** (gradual slewing leaves it alone), so **any** change in it is a step, however small: a 500 ms
+  step would otherwise make a 1.8 s reply look 2.3 s late. Outcomes are held until a `kern.boottime` reading
+  taken after the reply (or after the 2 s deadline) matches the one taken before the send. A send whose bracket
+  contains a step is counted **not measuring**, not loss or late, and a new clock epoch starts. The midnight
+  rollover of `--apple-time`'s date-less times is resolved against the ledger's own timeline.
 - **A network change pauses measuring until home is verified again.** With the network name and access point ID
-  redacted, the probe can't see "a different Wi-Fi network" directly, so it listens instead. Any of these is a
-  link change, and stops measuring at once:
-  - a `route -n monitor` message for the measured interface (link down or up, an address added or removed) or
-    for its route to the router;
-  - a different DHCP server or a new lease in `ipconfig getpacket` (checked every 30 s, and on any of the above);
-  - a different channel or band in the minute's Wi-Fi reading.
+  redacted, the probe can't see "a different Wi-Fi network" directly. Joining any network, including another one
+  that reuses the home's addresses, means the measured interface loses its address and gets one again (by DHCP).
+  So the **trigger** is a `route -n monitor` message for the measured interface: link down, or its address
+  removed or changed. That stops measuring at once. Roaming between the home's own access points keeps the
+  address, so it doesn't trigger, and isn't meant to.
 
-  To resume, the probe needs a **fresh** router MAC on the measured interface: it pings the router once, pinned
-  to that interface, then reads the entry for that interface with `arp -l -n -a -i <interface>`, which shows how
-  long each entry has left. A script can't flush the table without admin, so the entry counts as fresh only if its
-  remaining time shows it was resolved **after** the change. If the router doesn't answer, or no fresh entry
-  appears, the state is `unknown` until one does. This is
+  **Resuming needs proof of a fresh router MAC, not a timer.** An ARP entry's timers track traffic, so they can't
+  show that a mapping was looked up again, and a script can't flush the table. Instead the probe relies on the
+  kernel discarding the interface's ARP entries along with its address, and checks that it did:
+  1. after the trigger, the router's entry on that interface must be seen **absent** (or with a different MAC);
+  2. then the probe pings the router once, pinned to the interface, and reads the new entry: that one was
+     resolved after the change, so its MAC is the network's;
+  3. it matches the fingerprint: `at home`. It doesn't: `away` (or `new_router`).
 
-  exercised under the LaunchAgent in the probe slice: turning Wi-Fi off and on, joining another network with the
-  same addresses (a phone hotspot set to the home's subnet), and a DHCP renewal.
+  If the old entry is still there unchanged after an address change, the probe can't tell, and stays `unknown`
+  until it's seen absent. If the router doesn't answer, `unknown` too. Whether macOS discards the entries this way
+  is checked under the LaunchAgent in the probe slice, by turning Wi-Fi off and on, joining another network with
+  the same addresses (a phone hotspot set to the home's subnet), and renewing the DHCP lease; if it doesn't, a
+  re-joined probe stays `unknown`, and this rule is revisited before the probe ships.
 - **Always on, on a Mac:** a LaunchAgent runs only while its user is logged in. After a power cut, two separate
   settings decide whether the probe comes back: **"Start up automatically after a power failure"** (Energy
   settings) and **automatic login** (Users & Groups). **FileVault disables automatic login**, so on a
