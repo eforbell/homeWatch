@@ -7,7 +7,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 
-const { createProbeIngest, invalid, offsetFrom } = require('../lib/probe-ingest');
+const { appendDurable, createProbeIngest, invalid, offsetFrom } = require('../lib/probe-ingest');
 const { createTopology } = require('../lib/topology');
 const { createServer, homeServerLan } = require('../server');
 
@@ -50,7 +50,8 @@ test('commit, apply and read: a batch is stored once, its minutes once', () => {
   const { ingest, dir } = make();
   const r = ingest.receive({ device: DEV, body: report(1, [minute(T), minute(T, { target: 'lan-gateway' })]) });
   assert.deepEqual(r, { ack: 1, duplicate: false });
-  assert.deepEqual(ingest.receive({ device: DEV, body: report(1, [minute(T)]) }), { ack: 1, duplicate: true }, 'a resend is acknowledged, not stored');
+  assert.deepEqual(ingest.receive({ device: DEV, body: report(1, [minute(T), minute(T, { target: 'lan-gateway' })]) }), { ack: 1, duplicate: true }, 'a resend is acknowledged, not stored');
+  assert.equal(ingest.receive({ device: DEV, body: report(1, [minute(T)]) }).code, 'seq_reused', 'the same number for other data is refused');
   assert.equal(ingest.apply(), 1);
   assert.equal(ingest.apply(), 0, 'nothing new');
   const rows = ingest.minutes({ from: T - 60, to: T + 120 });
@@ -59,7 +60,8 @@ test('commit, apply and read: a batch is stored once, its minutes once', () => {
   assert.equal(ingest.status(DEV).state, 'home');
   assert.equal(ingest.status(DEV).version, '0.1.0');
   // The log names the exact record.
-  const entry = JSON.parse(fs.readFileSync(path.join(dir, 'raw', 'probes', 'received.ndjson'), 'utf8').trim());
+  const [head, entry] = fs.readFileSync(path.join(dir, 'raw', 'probes', 'received.ndjson'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.match(head.logId, /^[0-9a-f]{16}$/, 'the log names itself first');
   assert.equal(entry.batch, `${DEV}:1`);
   assert.equal(entry.file, path.join(DEV, `${dayOf(T + 90)}.ndjson`));
 });
@@ -115,20 +117,25 @@ test('recovery: a crash between the raw append and the log leaves an orphan that
 
 test('recovery: committed but not applied is applied on start; a failed apply leaves the cursor', () => {
   const dir = tmp();
-  let fail = true;
-  const { ingest } = make(dir, { t: T + 90 }, { failApply: () => { if (fail) throw new Error('disk full'); } });
+  let fail = false;
+  const append = (file, line) => {
+    if (fail && file.includes('probe-minutes')) throw new Error('disk full');
+    return appendDurable(file, line);
+  };
+  const { ingest } = make(dir, { t: T + 90 }, { append });
+  fail = true;
   ingest.receive({ device: DEV, body: report(1, [minute(T)]) });
   assert.throws(() => ingest.apply(), /disk full/);
-  assert.equal(ingest.cursor(), 0);
+  assert.equal(ingest.cursor().n, 0);
   fail = false;
   // A restart: the log is read back, and applying picks up from the cursor.
   const { ingest: again } = make(dir);
-  assert.equal(again.cursor(), 0);
+  assert.equal(again.cursor().n, 0);
   assert.equal(again.apply(), 1);
   assert.equal(again.minutes({ from: T - 60, to: T + 120 }).length, 1);
   assert.equal(again.status(DEV).state, 'home', 'live readings rebuilt from the records');
   // Applying the same entry twice (a crash after the rows, before the cursor) still reads as one row.
-  fs.writeFileSync(path.join(dir, 'live', 'probe-applied.json'), '{"n":0}\n');
+  fs.writeFileSync(path.join(dir, 'live', 'probe-applied.json'), '{"n":0}\n'); // a cursor from no log: starts over
   const { ingest: third } = make(dir);
   third.apply();
   assert.equal(third.minutes({ from: T - 60, to: T + 120 }).length, 1);
@@ -217,4 +224,58 @@ test('routes: enroll with a code, report with the token; browsers, bad tokens an
   } finally {
     server.close();
   }
+});
+
+test('a transient read error stops applying (the cursor stays); the batch is applied once it clears', () => {
+  const dir = tmp();
+  const { ingest } = make(dir);
+  ingest.receive({ device: DEV, body: report(1, [minute(T)]) });
+  const rawFile = path.join(dir, 'raw', 'probes', DEV, `${dayOf(T + 90)}.ndjson`);
+  fs.chmodSync(rawFile, 0o000);
+  try { assert.throws(() => ingest.apply(), /EACCES|permission/i); } finally { fs.chmodSync(rawFile, 0o640); }
+  assert.equal(ingest.cursor().n, 0, 'not skipped');
+  assert.equal(ingest.apply(), 1);
+  assert.equal(ingest.minutes({ from: T - 60, to: T + 120 }).length, 1);
+});
+
+test('a cursor that belongs to another log (a restored snapshot) starts over instead of skipping new batches', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'live'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'live', 'probe-applied.json'), JSON.stringify({ logId: 'elsewhere', n: 5, batch: 'x:5' }));
+  const { ingest } = make(dir);
+  for (let seq = 1; seq <= 3; seq += 1) ingest.receive({ device: DEV, body: report(seq, [minute(T - 60 * seq)]) });
+  assert.equal(ingest.apply(), 3);
+  assert.equal(ingest.minutes({ from: T - 600, to: T + 120 }).length, 3);
+  assert.equal(ingest.cursor().n, 3);
+});
+
+test('offsets older than 25 hours calibrate nothing; seq reuse, wrong kind and the rate limit are refused', () => {
+  const clock = { t: T + 90 };
+  const { ingest } = make(tmp(), clock);
+  ingest.receive({ device: DEV, body: report(1, []) });
+  const issued = ingest.issue(DEV, T + 90, T + 90.004);
+  ingest.receive({ device: DEV, body: report(2, [], { clock: { t0: T + 89.99, t1: issued.t1, t2: issued.t2, t3: T + 90.02, epoch0: 1, epoch3: 1 } }) });
+  clock.t = T + 26 * 3600;
+  ingest.receive({ device: DEV, body: report(3, [minute(Math.floor((clock.t - 120) / 60) * 60, { epoch: 1 })]) });
+  ingest.apply();
+  assert.equal(ingest.minutes({ from: clock.t - 600, to: clock.t }).at(-1).calibrated, false, 'a day-old offset is too old');
+  assert.equal(ingest.receive({ device: DEV, body: report(3, [minute(Math.floor((clock.t - 180) / 60) * 60)]) }).code, 'seq_reused');
+  assert.equal(ingest.receive({ device: DEV, kind: 'monitor', body: report(4, [minute(Math.floor((clock.t - 120) / 60) * 60)]) }).code, 'wrong_kind');
+  let last;
+  for (let seq = 10; seq < 400; seq += 1) { last = ingest.receive({ device: DEV, body: report(seq, []) }); if (last.code) break; }
+  assert.equal(last.code, 'slow_down');
+});
+
+test('an unfinished minute, out-of-range expired records and unknown fields are refused or dropped', () => {
+  const clock = { t: T + 30 };
+  const { ingest, dir } = make(tmp(), clock);
+  // Server time T+30 (uncalibrated: a minute's allowance for the probe's clock): T+60's minute can't be over yet.
+  ingest.receive({ device: DEV, body: report(1, [minute(T + 60), minute(T - 60)], { extra: 'x'.repeat(100), wifi: { link: 'wifi', bssid: '02-00-5E-10-00-02', ssid: 'Home' } }) });
+  const record = JSON.parse(fs.readFileSync(path.join(dir, 'raw', 'probes', DEV, `${dayOf(T + 30)}.ndjson`), 'utf8').trim());
+  assert.deepEqual(record.decisions.admitted, [1], 'a minute that can\'t be over yet is refused');
+  assert.equal('extra' in record.body, false);
+  assert.equal(record.body.wifi.bssid, '02:00:5e:10:00:02');
+  assert.equal('ssid' in record.body.wifi, false, 'only the fields Home Watch shows are kept');
+  assert.match(invalid(report(5, [], { expired: [{ fromSeq: 3, toSeq: 5 }] })), /expired/, 'no later than this batch');
+  assert.match(invalid(report(5, [], { expired: [{ fromSeq: 0, toSeq: 2 }] })), /expired/);
 });

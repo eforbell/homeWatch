@@ -299,7 +299,8 @@ const PROBE_BODY_LIMIT = 256 * 1024;
 // token. Not for browsers: no Origin (a browser always sends one on a POST), no navigation, JSON with a Bearer token
 // (or the code); no CORS is ever granted, so another site's page can't even ask. A member's identity is recorded
 // when present but isn't needed: tagged devices (a server, a shared PC) carry none. Refused while a restore runs.
-// Failed enrollments are limited (a code is ~40 bits and lives 15 minutes).
+// Failed enrollments are limited (a code is ~40 bits and lives 15 minutes). The limit is for everyone at once: anyone
+// who can reach Home Watch could hold enrollment off for ten minutes, which is accepted for a household tailnet.
 const enrollFailures = [];
 async function handleProbe(req, res, pathname, { probes, state, suite }) {
   try {
@@ -314,18 +315,18 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
       const cutoff = t1 - 600;
       while (enrollFailures.length && enrollFailures[0] < cutoff) enrollFailures.shift();
       if (enrollFailures.length >= 20) return sendJson(res, 429, { error: 'Too many wrong codes; wait ten minutes.', code: 'slow_down' });
+      // Counted as a failure until it succeeds, so parallel guesses can't all slip under the limit.
+      enrollFailures.push(t1);
       const result = await probes.enroll(await readJson(req));
-      if (result.error) {
-        if (result.code === 'bad_code') enrollFailures.push(t1);
-        return sendJson(res, result.code === 'bad_code' ? 403 : 400, result);
-      }
+      if (result.error) return sendJson(res, result.code === 'bad_code' ? 403 : 400, result);
+      enrollFailures.splice(enrollFailures.lastIndexOf(t1), 1);
       return sendJson(res, 201, result);
     }
     const auth = /^Bearer (\S+)$/.exec(req.headers.authorization || '');
     const device = auth ? probes.authenticate(auth[1]) : null;
     if (!device) return sendJson(res, 401, { error: 'Unknown or removed device; enroll it again.', code: 'unknown_device' });
     const body = await readJson(req, PROBE_BODY_LIMIT);
-    const result = await probes.report({ device: device.id, kind: device.kind, body, member, t1 });
+    const result = await probes.report({ device: device.id, kind: device.kind, token: auth[1], body, member, t1 });
     return sendJson(res, result.status || 200, result);
   } catch (error) {
     if (error && error.status) {
@@ -333,7 +334,7 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
       return sendJson(res, error.status, { error: error.message });
     }
     console.warn(`[home-watch] ${req.method} ${pathname} failed: ${error.message}`);
-    return sendJson(res, 500, { error: 'That failed; nothing was recorded.' });
+    return sendJson(res, 500, { error: 'That failed; try again.' });
   }
 }
 const DEVICE_PATH = /^\/api\/devices\/([0-9a-f]{12})$/;
@@ -578,14 +579,25 @@ async function main() {
   // are applied right after each report and every minute; a failed apply is retried then.
   const ingest = createProbeIngest({ rawDir: store.paths.rawDir, liveDir: store.paths.liveDir, dayOf: store.dayOf });
   const applyProbes = () => store.queue(async () => ingest.apply()).catch((error) => console.warn(`[home-watch] applying probe reports failed: ${error.message}`));
-  const lanAddress = homeServerLan(gatewayAddress);
+  // The home server's LAN address, looked up again every minute (DHCP may move it), logged when it changes.
+  let lan = { address: undefined, at: 0 };
+  const lanAddress = () => {
+    if (Date.now() - lan.at < 60_000) return lan.address;
+    const address = homeServerLan(gatewayAddress);
+    if (address !== lan.address) {
+      if (address) console.log(`[home-watch] probes measure the home server at its LAN address ${address}`);
+      else console.warn('[home-watch] no LAN address on the gateway\'s subnet: probes have no home server to measure (set HOME_SERVER_LAN)');
+    }
+    lan = { address, at: Date.now() };
+    return address;
+  };
   // What a probe measures, sent as data with every reply (a probe never runs code it's sent).
   const probeSettings = () => ({
     v: 1,
     reportS: 60,
     timeoutS: 2,
     spikeMs: 100,
-    targets: { homeServer: lanAddress, internet: internet[0] || null },
+    targets: { homeServer: lanAddress(), internet: internet[0] || null },
     intervalsS: { homeServer: 0.2, lanGateway: 1, internet: 1, wifi: 60 },
     fingerprint: (({ router, mac, subnet } = {}) => (router ? { router, mac, subnet } : null))(topology.describe({ full: true }).fingerprint || {}),
   });
@@ -597,9 +609,12 @@ async function main() {
       publishSoon();
       return { ...result, settings: probeSettings() };
     },
-    report: async ({ device, body, member, t1 }) => {
-      const result = await store.queue(async () => ingest.receive({ device, body, member, t1 }));
-      if (result.error) return { error: result.error, status: result.status };
+    report: async ({ device, kind, token, body, member, t1 }) => {
+      // The token is checked again in the queue: a device removed while this report waited is refused.
+      const result = await store.queue(async () => (topology.authenticate(token)
+        ? ingest.receive({ device, kind, body, member, t1 })
+        : { error: 'Unknown or removed device; enroll it again.', status: 401 }));
+      if (result.error) return { error: result.error, status: result.status, code: result.code };
       applyProbes();
       return { ack: result.ack, duplicate: result.duplicate, clock: ingest.issue(device, t1, Date.now() / 1000), settings: probeSettings() };
     },
@@ -623,6 +638,7 @@ async function main() {
     notes.reload();
     settings.reload();
     topology.reload(); // and reconciled with the credentials, which the restore didn't touch
+    ingest.reload();
     applySettings({ pin: true });
   }
   await collector.start();
