@@ -3,12 +3,13 @@
 #
 #   zsh install.sh <Home Watch address> <code>        e.g.  zsh install.sh https://home.example.ts.net/watch K7P3-QX9M
 #
-# The code comes from Home Watch: Settings -> Devices -> Add a device (it works once, for 15 minutes).
+# The code comes from Home Watch: Rooms and devices -> Get a code (it works once, for 15 minutes).
 #
 # What it does, and nothing else:
 #   1. checks this Mac is on the home network (its router and the router's MAC address);
 #   2. enrolls with Home Watch using the code, and stores the device token readable only by you;
-#   3. downloads the probe's two files from the same Home Watch, and shows their SHA-256;
+#   3. downloads the probe's files from the same Home Watch (before enrolling, so a failed download doesn't use up
+#      the code), and shows their SHA-256;
 #   4. installs a LaunchAgent for you (no admin): it shows as "home-watch-probe" in System Settings -> General ->
 #      Login Items, and runs while you're logged in.
 # Everything lives in ~/Library/Application Support/HomeWatchProbe. To remove it: zsh uninstall.sh
@@ -30,7 +31,9 @@ typeset -a args
 for a in "$@"; do [[ $a == --no-launchd ]] && launchd=0 || args+=("$a"); done
 (( ${#args} == 2 )) || fail "usage: zsh install.sh <Home Watch address> <code>"
 URL="${args[1]%/}"; CODE="${args[2]}"
-[[ $URL == https://* || $URL == http://127.0.0.1:* ]] || fail "the Home Watch address starts with https://"
+[[ $URL =~ '^(https://[A-Za-z0-9.-]+(:[0-9]+)?|http://127\.0\.0\.1:[0-9]+)(/[A-Za-z0-9._~-]+)*$' ]] || fail "the Home Watch address looks like https://home.example.ts.net/watch"
+[[ $CODE =~ '^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$' ]] || fail "the code looks like K7P3-QX9M"
+[[ $DIR != *[\<\>\&\"\']* ]] || fail "the probe's folder can't contain < > & or quotes"
 [[ $(uname -s) == Darwin ]] || fail "this installer is for macOS"
 
 # 1. The home network, as this Mac sees it: Wi-Fi if it's connected, else a wired port.
@@ -54,8 +57,16 @@ for o in $m; do for (( i = 7; i >= 0; i-- )); do (( (o >> i) & 1 )) && (( bits +
 subnet="$(( a[1] & m[1] )).$(( a[2] & m[2] )).$(( a[3] & m[3] )).$(( a[4] & m[4] ))/$bits"
 say "measuring $iface ($link); router $router"
 
-# 2. Enroll.
 mkdir -p "$DIR"; chmod 700 "$DIR"
+# 2. The probe's files, from the same Home Watch (first, so a failed download doesn't use up the code).
+for f in home-watch-probe ledger.awk uninstall.sh; do
+  curl -fsS --max-time 20 -o "$DIR/$f.part" "$URL/probe/macos/$f" || fail "couldn't download $f"
+  mv "$DIR/$f.part" "$DIR/$f"
+  say "$f sha256 $(shasum -a 256 "$DIR/$f" | awk '{print $1}')"
+done
+chmod 700 "$DIR/home-watch-probe"
+
+# 3. Enroll.
 body="{\"code\":\"$CODE\",\"fingerprint\":{\"router\":\"$router\",\"mac\":\"$mac\",\"subnet\":\"$subnet\"}}"
 reply=$(print -r -- "$body" | curl -sS --max-time 20 -w '\n%{http_code}' -H 'content-type: application/json' --data-binary @- "$URL/api/probe/enroll") \
   || fail "couldn't reach Home Watch at $URL"
@@ -66,17 +77,9 @@ fi
 umask 077
 print -r -- "$reply" | plutil -extract token raw -o "$DIR/token" -
 print -r -- "$reply" | plutil -extract settings json -o "$DIR/settings.json" -
-print -r -- "URL='$URL'" > "$DIR/probe.conf"
+print -r -- "$URL" > "$DIR/probe.conf"   # data: the probe reads it, never runs it
 chmod 600 "$DIR/token" "$DIR/settings.json" "$DIR/probe.conf"
 say "enrolled"
-
-# 3. The probe's files, from the same Home Watch.
-for f in home-watch-probe ledger.awk uninstall.sh; do
-  curl -fsS --max-time 20 -o "$DIR/$f.part" "$URL/probe/macos/$f" || fail "couldn't download $f"
-  mv "$DIR/$f.part" "$DIR/$f"
-  say "$f sha256 $(shasum -a 256 "$DIR/$f" | awk '{print $1}')"
-done
-chmod 700 "$DIR/home-watch-probe"
 
 # 4. The LaunchAgent.
 if (( launchd )); then
@@ -87,7 +90,7 @@ if (( launchd )); then
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>/bin/zsh</string><string>$DIR/home-watch-probe</string></array>
+  <key>ProgramArguments</key><array><string>$DIR/home-watch-probe</string></array>
   <key>EnvironmentVariables</key><dict><key>HOME_WATCH_PROBE_DIR</key><string>$DIR</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -98,6 +101,8 @@ if (( launchd )); then
 </plist>
 PLIST
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  # bootout returns before launchd has let go: wait (up to 10 s), or bootstrap fails.
+  for i in {1..20}; do launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break; sleep 0.5; done
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
   say "running; it shows in System Settings -> General -> Login Items as $LABEL"
   say "for it to run unattended, see the notes on automatic login and sleep in Home Watch's Settings"

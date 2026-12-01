@@ -18,8 +18,8 @@ Home Watch once a minute, so a room's lag shows up on Home Watch's page next to 
 
 ## Install
 
-1. In Home Watch, a parent opens **Settings → Devices → Add a device**, picks this Mac's room, and gets a one-time
-   code (it works once, for 15 minutes).
+1. In Home Watch, a parent opens **Rooms and devices**, names this Mac, picks its room and taps **Get a code** (a
+   one-time code; it works once, for 15 minutes). The page shows the commands below with your address filled in.
 2. On this Mac, in Terminal:
 
    ```sh
@@ -28,8 +28,8 @@ Home Watch once a minute, so a room's lag shows up on Home Watch's page next to 
    zsh install.sh https://<your Home Watch address>/watch <code>
    ```
 
-   It checks the Mac is on the home network, enrolls with the code, downloads the probe's two files from the same
-   Home Watch (and prints their SHA-256), and installs a LaunchAgent for you. No password is asked for.
+   It checks the Mac is on the home network, enrolls with the code, downloads the probe's files from the same Home
+   Watch (and prints their SHA-256), and installs a LaunchAgent for you. No password is asked for.
 3. macOS shows **"Background Items Added"**: that's the probe. It's listed in **System Settings → General → Login
    Items** as `home-watch-probe`.
 
@@ -52,4 +52,4 @@ A LaunchAgent runs while you're logged in. For a Mac that should measure all the
 zsh "$HOME/Library/Application Support/HomeWatchProbe/uninstall.sh"   # or the copy from Home Watch
 ```
 
-Then remove the device in Home Watch (**Settings → Devices**), which revokes its token.
+Then remove the device in Home Watch (**Rooms and devices**), which revokes its token.

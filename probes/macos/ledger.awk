@@ -17,12 +17,19 @@
 # "timed_out" (loss), and a reply after that is too late to count. The ICMP sequence only pairs a reply with its send,
 # within the timeout, so its 16-bit wrap doesn't matter.
 #
-# A minute is written once every slot in it is decided and the clock has moved 4 s past its end (the supervisor
-# checks for clock steps every second, so a minute that a step could have touched is never written: the run is
-# stopped first). A run that ends, for any reason, writes nothing more: its unfinished minutes are not measuring.
+# A minute is written only once every slot in it is decided AND the supervisor has vouched for the clock past it:
+# every second it writes the current wall time to `tickFile`, but only while kern.boottime is unchanged since this
+# run began (a step stops the run instead). A minute is written once that tick is past its end plus the timeout, so
+# no minute a clock step could have touched is ever written. If the supervisor is busy, minutes simply wait.
 #
-# Variables (-v): target, interval (s), boot (kern.boottime, s), epoch, day (the UTC midnight the run started on),
-# timeoutMs (2000), spikeMs (100).
+# The run stops itself (exit 3) and writes nothing more when time jumps: a gap between two lines longer than the
+# timeout (the Mac slept, or the clock stepped forward) or time going backwards. Its unfinished minutes are not
+# measuring, its waiting sends are never counted as loss, and the supervisor starts a fresh run. A run that ends for
+# any other reason also writes nothing more.
+#
+# Variables (-v): target, interval (s), boot (kern.boottime, s), epoch, start (wall time the run was started; the
+# first line's date is taken as the one nearest it), tickFile (no gating when empty: tests), timeoutMs (2000),
+# spikeMs (100).
 
 BEGIN {
   if (timeoutMs == "") timeoutMs = 2000
@@ -31,6 +38,10 @@ BEGIN {
   # The 48 latency buckets of lib/summary.js: 47 log-spaced edges from 0.1 ms to 90 s, 6 significant digits.
   for (i = 0; i < 47; i++) edge[i] = sprintf("%.6g", 0.1 * exp(log(900000) * i / 46)) + 0
   lastSecs = -1
+  lastWall = ""
+  tick = 0
+  day = int(start / 86400) * 86400
+  maxGap = (timeoutMs / 1000 > 2 * interval ? timeoutMs / 1000 : 2 * interval) + 0.5
   firstSlot = ""
   lastSlot = ""
   emitted = ""     # the last minute written
@@ -47,12 +58,31 @@ function bucket(r,    lo, hi, mid) {
 }
 
 # "HH:MM:SS.ffffff" -> epoch seconds, rolling the day over when the time of day goes backwards by more than 12 h.
-function wallOf(stamp,    p, secs) {
+# "HH:MM:SS.ffffff" -> epoch seconds. The first line takes the date that puts it nearest the run's start; later ones
+# roll over at midnight. A gap or a backward jump ends the run (see above).
+function wallOf(stamp,    p, secs, w) {
   split(stamp, p, ":")
   secs = p[1] * 3600 + p[2] * 60 + p[3]
-  if (lastSecs >= 0 && secs < lastSecs - 43200) day += 86400
+  if (lastSecs < 0) {
+    w = day + secs
+    if (w < start - 43200) day += 86400
+    else if (w > start + 43200) day -= 86400
+  } else if (secs < lastSecs - 43200) day += 86400
   lastSecs = secs
-  return day + secs
+  w = day + secs
+  if (lastWall != "" && (w - lastWall > maxGap || w < lastWall - 0.5)) exit 3
+  lastWall = w
+  return w
+}
+
+# The supervisor's latest vouched-for time (read at most once a second of ping time).
+function vouched(now,    line) {
+  if (tickFile == "") return now
+  if (now - lastTickRead < 1) return tick
+  lastTickRead = now
+  if ((getline line < tickFile) > 0) tick = line + 0
+  close(tickFile)
+  return tick
 }
 
 function minuteOf(s) { return int(sw[s] / 60) * 60 }
@@ -121,7 +151,7 @@ function emit(m,    s, a, lo, hi, n, answered, timedOut, missed, minR, maxR, his
 function flushMinutes(now,    m, s, open) {
   while (firstSlot != "" && firstSlot <= lastSlot) {
     m = minuteOf(firstSlot)
-    if (now < m + 64) return
+    if (now < m + 60 + timeout || vouched(now) < m + 60 + timeout) return
     open = 0
     for (s = firstSlot; s <= lastSlot && minuteOf(s) == m; s++) if (outcome[s] == "pending") { open = 1; break }
     if (open) return

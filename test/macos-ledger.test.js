@@ -40,9 +40,14 @@ function pingRun({ start, seconds, interval = 0.2, rtt = () => 5, skip = () => f
   return `PING ${address} (${address}): 56 data bytes\n${events.map((e) => e[1]).join('\n')}\n`;
 }
 
-function ledger(input, { interval = 0.2, target = 'home-server', epoch = 3, day = DAY } = {}) {
-  const out = spawnSync('awk', ['-v', `target=${target}`, '-v', `interval=${interval}`, '-v', `boot=${BOOT}`, '-v', `epoch=${epoch}`, '-v', `day=${day}`, '-f', LEDGER], { input, encoding: 'utf8' });
-  assert.equal(out.status, 0, out.stderr);
+// Runs the ledger over `input`. `start` is when the run began (the first line's date is taken from it); `status` is
+// the exit expected (3: the run stopped itself at a time jump); `tickFile`, when given, gates what's written.
+function ledger(input, { interval = 0.2, target = 'home-server', epoch = 3, start, status = 0, tickFile = '' } = {}) {
+  const first = /^(\d\d):(\d\d):(\d\d\.\d+)/m.exec(input);
+  const begin = start ?? (DAY + Number(first[1]) * 3600 + Number(first[2]) * 60 + Number(first[3]));
+  const out = spawnSync('awk', ['-v', `target=${target}`, '-v', `interval=${interval}`, '-v', `boot=${BOOT}`, '-v', `epoch=${epoch}`,
+    '-v', `start=${begin}`, '-v', `tickFile=${tickFile}`, '-f', LEDGER], { input, encoding: 'utf8' });
+  assert.equal(out.status, status, out.stderr);
   return out.stdout.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 }
 
@@ -101,7 +106,7 @@ test('spikes, min and max, and the edges carry round trips', () => {
 
 test('a run across UTC midnight keeps counting; a 1 s target works too', () => {
   const start = onSlot(DAY + 86400 - 70, 1);
-  const minutes = ledger(pingRun({ start, seconds: 200, interval: 1 }), { interval: 1, target: 'lan-gateway' });
+  const minutes = ledger(pingRun({ start, seconds: 200, interval: 1 }), { interval: 1, target: 'lan-gateway', start });
   const ts = minutes.map((m) => m.t);
   assert.ok(ts.includes(DAY + 86400), 'the minute after midnight');
   assert.ok(ts.every((t, i) => i === 0 || t === ts[i - 1] + 60), 'consecutive minutes');
@@ -115,4 +120,46 @@ test("ping's slow timer (0.2027 s for 0.2 s) isn't counted as missed; a real sta
   assert.ok(whole.length >= 2);
   assert.equal(whole[0].missed, 0, 'drift alone: nothing missed');
   assert.equal(minutes.reduce((n, m) => n + m.missed, 0), 5, 'the five-send stall');
+});
+
+// A run with a hole in its output: `holeAt` seconds in, everything stops for `holeS` seconds (the Mac slept, or the
+// clock jumped forward). A negative hole is the clock stepping back.
+function runWithHole({ start, seconds, holeAt, holeS, interval = 0.2 }) {
+  const before = pingRun({ start, seconds: holeAt, interval, rtt: (i) => (i === Math.floor(holeAt / interval) - 1 ? null : 4) });
+  const after = pingRun({ start: start + holeAt + holeS, seconds: seconds - holeAt, interval });
+  return before + after.split('\n').slice(1).join('\n');
+}
+
+test('a sleep stops the run: no fake missed minutes, no fake loss, nothing after it', () => {
+  const start = onSlot(DAY + 20000);
+  const minutes = ledger(runWithHole({ start, seconds: 200, holeAt: 150, holeS: 3600 }), { start, status: 3 });
+  assert.ok(minutes.every((m) => m.missed === 0 && m.timedOut === 0), JSON.stringify(minutes.map((m) => [m.missed, m.timedOut])));
+  assert.ok(minutes.every((m) => m.t < start + 150), 'nothing from after the gap');
+  assert.ok(minutes.length >= 1);
+});
+
+test('a forward clock step mid-minute, or a backward one, stops the run before that minute is written', () => {
+  const start = onSlot(DAY + 30000 - 125);
+  const forward = ledger(runWithHole({ start, seconds: 180, holeAt: 115, holeS: 10 }), { start, status: 3 });
+  assert.ok(forward.every((m) => m.missed === 0));
+  assert.ok(forward.every((m) => m.t + 60 <= start + 115), 'the minute the step landed in is never written');
+  const back = ledger(runWithHole({ start, seconds: 180, holeAt: 115, holeS: -30 }), { start, status: 3 });
+  assert.ok(back.every((m) => m.t + 60 <= start + 115));
+});
+
+test('minutes wait for the supervisor to vouch for the clock past them', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const start = onSlot(DAY + 40000);
+  const tickFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'hw-tick-')), 'tick');
+  fs.writeFileSync(tickFile, `${start}\n`); // vouched only up to the start: nothing may be written
+  assert.equal(ledger(pingRun({ start, seconds: 200 }), { start, tickFile }).length, 0);
+  fs.writeFileSync(tickFile, `${start + 1000}\n`);
+  assert.ok(ledger(pingRun({ start, seconds: 200 }), { start, tickFile }).length >= 2);
+});
+
+test("the first line's date is the one nearest the run's start (a run started just before midnight)", () => {
+  const start = onSlot(DAY + 86400 - 0.1, 1);
+  const minutes = ledger(pingRun({ start: start + 0.2, seconds: 200, interval: 1 }), { interval: 1, start });
+  assert.ok(minutes.every((m) => m.t >= DAY + 86400 - 60), 'filed after midnight, not a day early');
 });

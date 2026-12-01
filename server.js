@@ -239,7 +239,8 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     // same files as the repo's probes/ folder, for anyone who can read Home Watch.
     const probeFile = PROBE_FILE.exec(pathname);
     if (reading && probeFile) {
-      const body = fs.readFileSync(path.join(__dirname, 'probes', probeFile[1], probeFile[2]));
+      let body;
+      try { body = fs.readFileSync(path.join(__dirname, 'probes', probeFile[1], probeFile[2])); } catch { return sendJson(res, 404, { error: 'not found' }); }
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache', 'content-length': body.length,
         'x-content-type-options': 'nosniff', 'content-disposition': `inline; filename="${probeFile[2]}"` });
       return res.end(body);
