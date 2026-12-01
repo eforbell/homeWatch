@@ -120,23 +120,25 @@
         <div class="layout-list" id="aps-edit"></div>
         <button type="button" class="btn-text add" id="add-ap">+ Add an access point</button>
 
-        <div class="actions"><button type="button" class="btn-primary" id="layout-save">Save rooms and access points</button></div>
-        <p class="fine form-msg" id="layout-msg" aria-live="polite"></p>
-
         <h3 class="sub-title">Devices</h3>
         <div class="layout-list" id="devices-list"></div>
+
+        <div class="actions"><button type="button" class="btn-primary" id="layout-save">Save rooms, access points and devices</button></div>
+        <p class="fine form-msg" id="layout-msg" aria-live="polite"></p>
+
+        <h3 class="sub-title">Add a device</h3>
         <form class="note-form" id="device-form">
           <label class="field grow"><span>Name</span><input type="text" id="device-name" maxlength="40" required placeholder="Mac mini, main floor"></label>
           <label class="field"><span>Kind</span>
-            <select id="device-kind"><option value="room">Room probe</option><option value="monitor">Second monitor (another Home Watch)</option></select>
+            <select id="device-kind"><option value="room">Room probe</option><option value="monitor" disabled>Second monitor (coming later)</option></select>
           </label>
           <label class="field"><span>Computer</span>
-            <select id="device-platform"><option value="macos">Mac</option><option value="linux">Linux</option><option value="windows">Windows</option><option value="home-watch">Home Watch server</option></select>
+            <select id="device-platform"><option value="macos">Mac</option><option value="linux" disabled>Linux (coming later)</option><option value="windows" disabled>Windows (coming later)</option></select>
           </label>
           <label class="field"><span>Room</span><select id="device-room"></select></label>
           <button type="submit" class="btn-primary">Get a code</button>
         </form>
-        <div class="device-code hidden" id="device-code" aria-live="polite"></div>
+        <div id="device-code" aria-live="polite"></div>
         <p class="fine form-msg" id="device-msg" aria-live="polite"></p>
 
         <h3 class="sub-title">Home network</h3>

@@ -409,63 +409,72 @@
   }
 
   // ── Rooms and devices (parents) ──────────────────────────────────────────────────────────────────────
-  // An editable copy of the layout: rooms and access points change here and are saved together (with the revision
-  // read, so a second parent's edit isn't overwritten). A new room has no id yet: access points and devices point at
-  // rooms by their place in the list until it's saved.
+  // An editable copy of the layout: rooms, access points and devices' names and rooms change here and are saved
+  // together, with the revision read, so a second parent's edit isn't overwritten. A new room has no id yet: access
+  // points and devices point at rooms by their place in the list until it's saved. Enrolling a device (on another
+  // computer) changes the revision too, so the device list is refreshed while a code is out and whenever the page
+  // comes back into view, keeping unsaved edits as long as nobody else changed the rooms meanwhile.
   let layout = null;
+  let loadedRooms = '';   // the rooms and access points as last read from Home Watch, to tell whose change a new revision is
   const PLATFORMS = { macos: 'Mac', linux: 'Linux', windows: 'Windows', 'home-watch': 'Home Watch server' };
   const STATUS = { active: 'Enrolled', removed: 'Removed', needs_enrollment: 'Needs enrolling again' };
 
-  function roomSelect(selected, { none = 'No room' } = {}) {
-    const select = el('select');
+  const roomName = (i) => (layout.rooms[i]?.name || `Room ${i + 1}`);
+  function roomSelect(selected, { none = 'No room', label } = {}) {
+    const select = el('select', label ? { 'aria-label': label } : {});
     select.append(el('option', { value: '' }, none));
     layout.rooms.forEach((r, i) => {
-      const option = el('option', { value: String(i) }, r.name || `Room ${i + 1}`);
+      const option = el('option', { value: String(i) }, roomName(i));
       if (selected === i) option.selected = true;
       select.append(option);
     });
     return select;
   }
-  const roomIndexOf = (id) => (id ? layout.rooms.findIndex((r) => r.id === id) : -1);
-
   function field(label, input) {
     const wrap = el('label', { class: 'field' });
     wrap.append(el('span', {}, label), input);
     return wrap;
   }
+  // Renaming a room updates the menus that name it, in place: rebuilding the panel would swallow the next tap.
+  function renameRoomEverywhere(i) {
+    document.querySelectorAll(`#layout-card select option[value="${i}"]`).forEach((o) => { o.textContent = roomName(i); });
+    const del = $('rooms-edit').querySelectorAll('.layout-row')[i]?.querySelector('button');
+    if (del) del.setAttribute('aria-label', `Remove ${roomName(i)}`);
+  }
 
   function renderLayout() {
+    const pickedRoom = $('device-room').value; // the new device's room survives a rebuild
     $('rooms-edit').replaceChildren(...layout.rooms.map((r, i) => {
       const row = el('div', { class: 'layout-row' });
       const name = el('input', { type: 'text', maxlength: '40', value: r.name, placeholder: 'Living room' });
-      name.addEventListener('input', () => { r.name = name.value; });
-      name.addEventListener('change', renderLayout);
-      const del = el('button', { type: 'button', class: 'btn-text', 'aria-label': `Remove the room ${r.name}` }, 'Remove');
+      name.addEventListener('input', () => { r.name = name.value; renameRoomEverywhere(i); });
+      const del = el('button', { type: 'button', class: 'btn-text', 'aria-label': `Remove ${roomName(i)}` }, 'Remove');
       del.addEventListener('click', () => {
         layout.rooms.splice(i, 1);
         for (const x of [...layout.aps, ...layout.devices]) {
-          if (x.room === i) x.room = -1; else if (x.room > i) x.room -= 1;
+          if (x.room === i) { x.room = -1; x.changed = true; } else if (x.room > i) x.room -= 1;
         }
         renderLayout();
       });
-      row.append(field('Room', name), del);
+      row.append(field(`Room ${i + 1}`, name), del);
       return row;
     }));
     if (!layout.rooms.length) $('rooms-edit').append(el('p', { class: 'fine' }, 'No rooms yet.'));
 
     $('aps-edit').replaceChildren(...layout.aps.map((a, i) => {
       const row = el('div', { class: 'layout-row' });
+      const n = `Access point ${i + 1}`;
       const name = el('input', { type: 'text', maxlength: '40', value: a.name, placeholder: 'Hallway mesh' });
       name.addEventListener('input', () => { a.name = name.value; });
       const room = roomSelect(a.room);
       room.addEventListener('change', () => { a.room = room.value === '' ? -1 : Number(room.value); });
-      const channels = el('input', { type: 'text', value: a.channelsText, placeholder: '149/5, 6/2.4', inputmode: 'text' });
+      const channels = el('input', { type: 'text', value: a.channelsText, placeholder: '149/5, 6/2.4', autocapitalize: 'off', spellcheck: 'false' });
       channels.addEventListener('input', () => { a.channelsText = channels.value; });
       const bssids = el('input', { type: 'text', value: a.bssidsText, placeholder: 'optional', autocapitalize: 'off', spellcheck: 'false' });
       bssids.addEventListener('input', () => { a.bssidsText = bssids.value; });
-      const del = el('button', { type: 'button', class: 'btn-text', 'aria-label': `Remove the access point ${a.name}` }, 'Remove');
+      const del = el('button', { type: 'button', class: 'btn-text row-end', 'aria-label': `Remove ${a.name || n}` }, 'Remove access point');
       del.addEventListener('click', () => { layout.aps.splice(i, 1); renderLayout(); });
-      row.append(field('Access point', name), field('Room', room), field('Channels', channels), field('Radio ids', bssids), del);
+      row.append(field(n, name), field(`${n}: room`, room), field(`${n}: channels`, channels), field(`${n}: radio ids`, bssids), del);
       return row;
     }));
     if (!layout.aps.length) $('aps-edit').append(el('p', { class: 'fine' }, 'No access points yet.'));
@@ -476,17 +485,18 @@
       name.addEventListener('input', () => { d.name = name.value; d.changed = true; });
       const room = roomSelect(d.room);
       room.addEventListener('change', () => { d.room = room.value === '' ? -1 : Number(room.value); d.changed = true; });
-      row.append(field('Device', name), field('Room', room));
+      row.append(field('Device', name), field(`${d.name}: room`, room));
       if (d.status !== 'removed') {
         const del = el('button', { type: 'button', class: 'btn-text', 'aria-label': `Remove the device ${d.name}` }, 'Remove');
         del.addEventListener('click', async () => {
           if (!window.confirm(`Remove ${d.name}? It stops reporting at once; its history stays.`)) return;
-          try { await sendJson('DELETE', `api/devices/${encodeURIComponent(d.id)}`); await loadLayout(); } catch (error) { say('device-msg', error.message, true); }
+          del.disabled = true;
+          try { await sendJson('DELETE', `api/devices/${encodeURIComponent(d.id)}`); await refreshDevices(); } catch (error) { say('device-msg', error.message, true); del.disabled = false; }
         });
         row.append(del);
       }
       const bits = [d.kind === 'monitor' ? 'Second monitor' : 'Room probe', PLATFORMS[d.platform] || '', d.enrolledAt ? `added ${when(d.enrolledAt)}` : ''];
-      const meta = el('span', { class: 'meta' }, bits.filter(Boolean).join(' · ') + ' · ');
+      const meta = el('span', { class: 'meta' }, `${bits.filter(Boolean).join(' · ')} · `);
       meta.append(el('span', { class: `status-${d.status}` }, STATUS[d.status] || d.status));
       if (d.restored) meta.append(document.createTextNode(' · restored from a backup: name it and pick its room'));
       row.append(meta);
@@ -494,7 +504,7 @@
     }));
     if (!layout.devices.length) $('devices-list').append(el('p', { class: 'fine' }, 'No devices yet. Add one below.'));
 
-    const deviceRoom = roomSelect(-1, { none: 'Pick later' });
+    const deviceRoom = roomSelect(pickedRoom === '' || pickedRoom == null ? -1 : Number(pickedRoom), { none: 'Pick later' });
     deviceRoom.id = 'device-room';
     $('device-room').replaceWith(deviceRoom);
 
@@ -504,10 +514,10 @@
       : 'Not set yet: the first room probe enrolled records the home network it sees.';
   }
 
-  async function loadLayout() {
-    let body;
-    try { body = await getJson('api/topology'); } catch { return; }
+  const roomsSnapshot = (body) => JSON.stringify([body.rooms, body.accessPoints]);
+  function fromServer(body) {
     const roomOf = (id) => body.rooms.findIndex((r) => r.id === id);
+    loadedRooms = roomsSnapshot(body);
     layout = {
       revision: body.revision,
       fingerprint: body.fingerprint || null,
@@ -519,11 +529,47 @@
     renderLayout();
   }
 
+  async function loadLayout() {
+    try {
+      fromServer(await getJson('api/topology'));
+      say('layout-msg', '');
+    } catch {
+      say('layout-msg', "Couldn't load the rooms and devices; reopen the page to try again.", true);
+    }
+  }
+
+  // Takes in what changed elsewhere (devices enrolled or removed) without losing unsaved edits, as long as nobody
+  // changed the rooms or access points meanwhile; if they did, offers to load the latest instead.
+  async function refreshDevices() {
+    if (!layout) return loadLayout();
+    let body;
+    try { body = await getJson('api/topology'); } catch { return undefined; }
+    if (body.revision === layout.revision) return undefined;
+    if (roomsSnapshot(body) !== loadedRooms) { offerLatest(); return undefined; }
+    const edits = new Map(layout.devices.filter((d) => d.changed).map((d) => [d.id, d]));
+    const roomOf = (id) => body.rooms.findIndex((r) => r.id === id);
+    layout.revision = body.revision;
+    layout.fingerprint = body.fingerprint || null;
+    layout.devices = body.devices.map((d) => {
+      const mine = edits.get(d.id);
+      return mine ? { ...d, name: mine.name, room: mine.room, changed: true } : { ...d, room: roomOf(d.homeRoomId), changed: false };
+    });
+    renderLayout();
+    return undefined;
+  }
+  function offerLatest() {
+    const msg = $('layout-msg');
+    msg.textContent = 'The rooms changed on Home Watch since this page loaded them. ';
+    msg.classList.add('bad');
+    const btn = el('button', { type: 'button', class: 'btn-text add' }, 'Load the latest (your unsaved changes here are dropped)');
+    btn.addEventListener('click', loadLayout);
+    msg.append(btn);
+  }
+
   // "149/5, 6/2.4" -> [{ channel: 149, band: '5' }, ...], or null when something doesn't read.
   function parseChannels(text) {
-    const parts = text.split(/[\s,]+/).filter(Boolean);
     const out = [];
-    for (const p of parts) {
+    for (const p of text.split(/[\s,]+/).filter(Boolean)) {
       const m = /^(\d{1,3})\/(2\.4|5|6)$/.exec(p);
       if (!m) return null;
       out.push({ channel: Number(m[1]), band: m[2] });
@@ -532,9 +578,19 @@
   }
   const roomRef = (i) => (i >= 0 ? (layout.rooms[i].id ? { roomId: layout.rooms[i].id } : { roomIndex: i }) : { roomId: null });
 
-  $('add-room').addEventListener('click', () => { layout.rooms.push({ name: '' }); renderLayout(); $('rooms-edit').querySelector('.layout-row:last-child input')?.focus(); });
-  $('add-ap').addEventListener('click', () => { layout.aps.push({ name: '', room: -1, channelsText: '', bssidsText: '' }); renderLayout(); });
+  $('add-room').addEventListener('click', () => {
+    if (!layout) return;
+    layout.rooms.push({ name: '' });
+    renderLayout();
+    $('rooms-edit').querySelector('.layout-row:last-child input')?.focus();
+  });
+  $('add-ap').addEventListener('click', () => {
+    if (!layout) return;
+    layout.aps.push({ name: '', room: -1, channelsText: '', bssidsText: '' });
+    renderLayout();
+  });
   $('layout-save').addEventListener('click', async () => {
+    if (!layout) return;
     const accessPoints = [];
     for (const a of layout.aps) {
       const channels = parseChannels(a.channelsText);
@@ -548,49 +604,56 @@
       accessPoints,
       devices: layout.devices.filter((d) => d.changed).map((d) => ({ id: d.id, name: d.name, ...roomRef(d.room) })),
     };
+    const save = $('layout-save');
+    save.disabled = true;
     try {
-      await sendJson('PUT', 'api/topology', body);
+      const result = await sendJson('PUT', 'api/topology', body);
+      fromServer(result.topology);
       say('layout-msg', 'Saved.');
-      await loadLayout();
     } catch (error) {
-      say('layout-msg', error.status === 409 ? 'Someone else changed this meanwhile. Reload the page to see their changes, then make yours again.' : error.message, true);
-    }
+      if (error.status === 409) offerLatest(); else say('layout-msg', error.message, true);
+    } finally { save.disabled = false; }
   });
 
-  // The page's own address, which is also the address probes report to.
-  const homeWatchUrl = () => new URL('.', window.location.href).href.replace(/\/$/, '');
-  function installSteps(platform, code) {
-    if (platform !== 'macos') return null;
-    const url = homeWatchUrl();
-    return [
-      `curl -fsSLO ${url}/probe/macos/install.sh`,
-      'less install.sh',
-      `zsh install.sh ${url} ${code}`,
-    ].join('\n');
+  // The page's own address, which is also the address probes report to (only a plain https or local address is
+  // ever put in a command).
+  function homeWatchUrl() {
+    const url = new URL('.', window.location.href).href.replace(/\/$/, '');
+    return /^(https:\/\/[A-Za-z0-9.-]+(:\d+)?|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)(\/[A-Za-z0-9._~-]+)*$/.test(url) ? url : null;
   }
+  function installSteps(kind, platform, code) {
+    const url = homeWatchUrl();
+    if (kind !== 'room' || platform !== 'macos' || !url) return null;
+    return [`curl -fsSLO '${url}/probe/macos/install.sh'`, 'less install.sh', `zsh install.sh '${url}' ${code}`].join('\n');
+  }
+  let codeTimer = null;
   $('device-form').addEventListener('submit', async (event) => {
     event.preventDefault();
+    if (!layout) return;
     const roomIndex = $('device-room').value === '' ? -1 : Number($('device-room').value);
     if (roomIndex >= 0 && !layout.rooms[roomIndex].id) { say('device-msg', 'Save the new room first, then add the device.', true); return; }
+    const kind = $('device-kind').value;
     const platform = $('device-platform').value;
+    const submit = $('device-form').querySelector('button[type=submit]');
+    submit.disabled = true;
     try {
-      const made = await sendJson('POST', 'api/devices/code', { kind: $('device-kind').value, name: $('device-name').value, platform,
+      const made = await sendJson('POST', 'api/devices/code', { kind, name: $('device-name').value, platform,
         homeRoomId: roomIndex >= 0 ? layout.rooms[roomIndex].id : null });
-      const box = $('device-code');
-      const steps = installSteps(platform, made.code);
-      box.replaceChildren(
-        el('div', {}, `Code for ${made.name}:`),
-        el('div', { class: 'code' }, made.code),
-        el('div', { class: 'fine' }, `Works once, until ${clock(made.expiresAt)}.`),
-        ...(steps
-          ? [el('div', { class: 'fine' }, 'On that Mac, in Terminal (read install.sh before running it):'), el('pre', {}, steps)]
-          : [el('div', { class: 'fine' }, `The ${PLATFORMS[platform]} probe isn't available yet; the code will work for it once it is.`)]),
-      );
-      box.classList.remove('hidden');
+      const steps = installSteps(kind, platform, made.code);
+      const box = el('div', { class: 'device-code' });
+      box.append(el('div', {}, `Code for ${made.name}:`), el('div', { class: 'code' }, made.code),
+        el('div', { class: 'fine' }, `Works once, until ${clock(made.expiresAt)}. The device appears below once it's enrolled.`));
+      if (steps) box.append(el('div', { class: 'fine' }, 'On that Mac, in Terminal (read install.sh before running it):'), el('pre', {}, steps));
+      $('device-code').replaceChildren(box);
       say('device-msg', '');
       $('device-name').value = '';
-    } catch (error) { say('device-msg', error.message, true); }
+      // Watch for it to enroll (every 10 s while the code lasts).
+      clearInterval(codeTimer);
+      codeTimer = setInterval(() => { if (Date.now() / 1000 > made.expiresAt) clearInterval(codeTimer); else refreshDevices(); }, 10000);
+    } catch (error) { say('device-msg', error.message, true); } finally { submit.disabled = false; }
   });
+  // Coming back from the Mac where the probe was installed: pick up the new device.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && layout && !$('layout-card').classList.contains('hidden')) refreshDevices(); });
 
   // ── Reports ──────────────────────────────────────────────────────────────────────────────────────────
   // Each download is a plain link (the browser streams the file to disk); its query is the range and the opt-ins.
