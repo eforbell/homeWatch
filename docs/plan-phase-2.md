@@ -558,6 +558,18 @@ A **Rooms** section below the internet section, visible to everyone:
 
 - **Tap a room** for the detail: each device's 24 h strip of round trips and spikes, drawn on the same time axis
   as the house internet strip, with access-point changes marked ("moved to Hallway mesh at 9:14 pm").
+
+  As built (slice 8b, server): `GET api/rooms/:id/history?from&to` takes the house strip's own span (10 minutes
+  to 48 hours, default the last day) and answers in bins of a minute (spans up to 2 hours) or five minutes. A
+  device is in a room's history if it usually lives there or measured from there; each bin is its minutes measured
+  from this room (median, max, spikes, loss, longest gap, clean), or marked elsewhere when it spent the bin only in
+  other rooms. Where it was comes from each report's Wi-Fi reading, read back from the committed raw records: a
+  minute is placed by its own batch's reading (a backlog sent after an outage lands where its minutes were), and a
+  reading is timed by the end of its batch's last minute. A reading that can't tell (no Wi-Fi reading, or
+  re-checking the network with only a channel to go by) keeps the place before it and isn't a change; from home, an
+  access point that isn't in the list means the home room, as on the live card. Access-point changes are listed
+  with the access point's or room's name, "wired" or "away"; radio ids and channels never leave. A room whose only
+  probe is measuring from another room says so (`elsewhere`) instead of reading "no probe yet".
 - **Check my connection** is a button at the top of the section, so it's one tap from the household banner.
 
 Phase 1 kept the page fast on a phone; the Rooms section loads after the internet section and doesn't delay it.

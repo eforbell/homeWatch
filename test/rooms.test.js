@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
 
-const { accessPointFor, judge, mergeProbeMinutes, roomsView, signalWord } = require('../lib/rooms');
+const { accessPointFor, internetFrom, judge, mergeProbeMinutes, roomHistory, roomsView, signalWord } = require('../lib/rooms');
 const { bucketOf } = require('../lib/summary');
 const { createServer } = require('../server');
 
@@ -179,6 +179,13 @@ test('a device is placed in the room of the access point it is near, else its ho
   assert.deepEqual(moved.rooms.map((r) => [r.name, r.status, r.devices.map((d) => d.name)]),
     [['Upstairs', 'empty', []], ['Main floor', 'smooth', ['Mac mini']]]);
   assert.equal(moved.rooms[1].devices[0].usuallyIn, 'Upstairs');
+  // The room it usually lives in says where it is, instead of "no probe yet".
+  assert.deepEqual(moved.rooms[0].elsewhere, [{ name: 'Mac mini', room: 'Main floor' }]);
+  assert.deepEqual(moved.rooms[1].elsewhere, []);
+  assert.equal('homeRoomId' in moved.rooms[1].devices[0], false);
+  // Re-checking the network (state unknown): no channel match, so its home room.
+  const unsure = view({ layout: layout({ rooms, accessPoints: aps }), live: heard({ state: 'unknown', wifi: { t: NOW - 20, link: 'wifi', channel: 36, band: '5' } }) });
+  assert.deepEqual(unsure.rooms[0].devices.map((d) => [d.name, d.accessPoint]), [['Mac mini', null]]);
   // An access point with no room, or none matched: its home room.
   const home = view({ layout: layout({ rooms, accessPoints: aps }), live: near(149) });
   assert.deepEqual(home.rooms[0].devices.map((d) => [d.name, d.accessPoint, d.usuallyIn]), [['Mac mini', 'Loose', null]]);
@@ -194,4 +201,125 @@ test('merging tolerates minutes without edge slots and in any order', () => {
   const late = minute(1, { first: { slot: 5, outcome: 'timed_out' }, lossRunStart: 2 });
   const early = minute(0, { last: { slot: 4, outcome: 'timed_out' }, lossRunEnd: 2 });
   assert.equal(mergeProbeMinutes([late, early]).lossRunMax, 4);
+});
+
+test('the house internet for the rooms: impaired time inside internet incidents only, an open one to now', () => {
+  assert.equal(internetFrom(null), null);
+  const result = { from: T, now: T + 600, quorum: { impaired: [[T + 10, T + 14], [T + 100, T + 200]], unknown: [[T + 500, T + 520]] },
+    incidents: [{ type: 'internet', start: T + 90, closedAt: null }, { type: 'lan', start: T, closedAt: T + 20 }] };
+  const got = internetFrom(result);
+  assert.deepEqual(got.impaired, [[T + 100, T + 200]], 'the 4 s blip outside an incident marks nothing');
+  assert.deepEqual(got.known, [[T, T + 500], [T + 520, T + 600]]);
+});
+
+test("a room's history: each device's bins here or elsewhere, its access-point changes, names only", () => {
+  const rooms = [{ id: 'r1', name: 'Upstairs' }, { id: 'r2', name: 'Main floor' }];
+  const aps = [{ id: 'a1', name: 'Hallway mesh', roomId: 'r1', bssids: ['02:00:5e:10:00:01'], channels: [{ channel: 149, band: '5' }] },
+    { id: 'a2', name: 'Kitchen mesh', roomId: 'r2', bssids: [], channels: [{ channel: 36, band: '5' }] }];
+  const devices = [
+    { id: 'aaaaaaaaaaaa', name: 'MacBook Air', kind: 'room', platform: 'macos', homeRoomId: 'r1', status: 'active' },
+    { id: 'bbbbbbbbbbbb', name: 'Mac mini', kind: 'room', platform: 'macos', homeRoomId: 'r2', status: 'active' },
+    { id: 'cccccccccccc', name: 'Old PC', kind: 'room', platform: 'windows', homeRoomId: 'r1', status: 'removed' },
+  ];
+  // The laptop: 20 minutes upstairs (by radio id), then carried to the kitchen (by channel) for 10.
+  const air = Array.from({ length: 30 }, (_, i) => minute(i, { spikes: i === 3 ? 30 : 0 }));
+  const mini = Array.from({ length: 30 }, (_, i) => minute(i, { device: 'bbbbbbbbbbbb' }));
+  const wifiAt = (i, w) => ({ t: T + i * 60 + 62, state: 'home', wifi: { link: 'wifi', band: '5', rssiDbm: -60, bssid: null, channel: null, ...w } });
+  const readings = new Map([
+    ['aaaaaaaaaaaa', [...Array.from({ length: 20 }, (_, i) => wifiAt(i, { bssid: '02:00:5e:10:00:01', channel: 149 })),
+      ...Array.from({ length: 10 }, (_, i) => wifiAt(20 + i, { channel: 36 }))]],
+    ['bbbbbbbbbbbb', [{ t: T + 62, state: 'home', wifi: { link: 'wired' } }]],
+  ]);
+  const args = { layout: layout({ rooms, accessPoints: aps, devices }), minutes: [...air, ...mini, minute(0, { target: 'internet' })], readings,
+    from: T, to: T + 1800, binS: 300, intervalsS: INTERVALS, spikeMs: 100 };
+
+  const up = roomHistory({ ...args, roomId: 'r1' });
+  assert.deepEqual(up.room, { id: 'r1', name: 'Upstairs' });
+  assert.deepEqual(up.devices.map((d) => [d.name, d.usuallyHere, d.removed]), [['MacBook Air', true, false]], 'a removed device with nothing in the span has no row');
+  const [laptop] = up.devices;
+  assert.deepEqual(laptop.points.map((p) => (p.elsewhere ? 'elsewhere' : p.clean ? 'clean' : 'spiky')),
+    ['spiky', 'clean', 'clean', 'clean', 'elsewhere', 'elsewhere']);
+  assert.equal(laptop.points[0].spikes, 30);
+  assert.equal(laptop.points[1].medianMs > 0, true);
+  assert.deepEqual(laptop.moves, [{ t: T + 20 * 60 + 62, kind: 'wifi', accessPoint: 'Kitchen mesh', room: 'Main floor' }]);
+  // Removed, but it measured here in the span: its row stays.
+  const kept = roomHistory({ ...args, minutes: [...args.minutes, minute(2, { device: 'cccccccccccc' })], roomId: 'r1' });
+  assert.deepEqual(kept.devices.map((d) => [d.name, d.removed, d.points.length]), [['MacBook Air', false, 6], ['Old PC', true, 1]]);
+
+  const down = roomHistory({ ...args, roomId: 'r2' });
+  assert.deepEqual(down.devices.map((d) => [d.name, d.usuallyHere]), [['MacBook Air', false], ['Mac mini', true]]);
+  assert.deepEqual(down.devices[0].points.map((p) => p.elsewhere ? 'elsewhere' : 'here'), ['elsewhere', 'elsewhere', 'elsewhere', 'elsewhere', 'here', 'here']);
+  assert.equal(down.devices[1].points.length, 6, 'wired, in its home room the whole time');
+  assert.deepEqual(down.devices[1].moves, []);
+
+  const json = JSON.stringify([up, down]);
+  for (const secret of ['02:00:5e', 'bssid', 'channel', 'rssi']) assert.equal(json.includes(secret), false, secret);
+  assert.equal(roomHistory({ ...args, roomId: 'nope' }), null);
+  // While re-checking the network, a channel says nothing: the laptop stays in its home room.
+  const unsure = new Map([['aaaaaaaaaaaa', readings.get('aaaaaaaaaaaa').map((r) => ({ ...r, state: 'unknown' }))]]);
+  const stay = roomHistory({ ...args, readings: unsure, roomId: 'r1' });
+  assert.equal(stay.devices[0].points.every((p) => !p.elsewhere), true);
+});
+
+test('GET api/rooms/:id/history: the span asked for, 404 for no such room, and restores', async () => {
+  const state = { restoring: false };
+  const asked = [];
+  const probes = { rooms: () => ({}), roomHistory: (q) => {
+    asked.push(q);
+    if (q.id === 'eeeeeeeeeeee') throw new RangeError('Invalid time value');
+    return q.id === 'abcdefabcdef' ? { room: { id: q.id }, devices: [] } : null;
+  } };
+  const server = createServer({ probe: { health: () => ({ alive: true }) }, state, probes });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const get = (p) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: server.address().port, path: p }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+    }).on('error', reject);
+  });
+  try {
+    const ok = await get(`/api/rooms/abcdefabcdef/history?from=${T}&to=${T + 3600}`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.ready, true);
+    assert.deepEqual(asked[0], { id: 'abcdefabcdef', from: T, to: T + 3600 });
+    assert.equal((await get('/api/rooms/123456789012/history')).status, 404);
+    assert.equal((await get('/api/rooms/ABC/history')).status, 404, 'not a room id: not this route');
+    assert.equal((await get('/api/rooms/eeeeeeeeeeee/history')).status, 500, 'a failure is an answer, not a crash');
+    state.restoring = true;
+    assert.deepEqual((await get('/api/rooms/abcdefabcdef/history')).body, { ready: false, restoring: true });
+  } finally { server.close(); }
+});
+
+test("placement: by its own batch after an outage; a reading that can't tell keeps the place; away and wired", () => {
+  const rooms = [{ id: 'r1', name: 'Upstairs' }, { id: 'r2', name: 'Main floor' }];
+  const aps = [{ id: 'a1', name: 'Hallway mesh', roomId: 'r1', bssids: [], channels: [{ channel: 149, band: '5' }] },
+    { id: 'a2', name: 'Kitchen mesh', roomId: 'r2', bssids: [], channels: [{ channel: 36, band: '5' }] }];
+  const devices = [{ id: 'aaaaaaaaaaaa', name: 'MacBook Air', kind: 'room', platform: 'macos', homeRoomId: 'r1', status: 'active' }];
+  const base = { layout: layout({ rooms, accessPoints: aps, devices }), from: T, to: T + 1800, binS: 300, intervalsS: INTERVALS, spikeMs: 100 };
+  const wifi = (channel) => ({ link: 'wifi', band: '5', channel, bssid: null, rssiDbm: -60 });
+
+  // 20 minutes in the kitchen with no reading near them in time, only their own batches' (a backlog's readings are
+  // timed by their minutes, but a minute row is placed by its batch even without that).
+  const rows = Array.from({ length: 30 }, (_, i) => minute(i, { batch: `aaaaaaaaaaaa:${i}` }));
+  const readings = new Map([['aaaaaaaaaaaa', rows.map((r, i) => ({ t: T + 5000 + i, batch: r.batch, state: 'home', wifi: wifi(i < 10 || i >= 20 ? 149 : 36) }))]]);
+  const kitchen = roomHistory({ ...base, roomId: 'r2', minutes: rows, readings });
+  assert.deepEqual(kitchen.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['elsewhere', 'elsewhere', 'here', 'here', 'elsewhere', 'elsewhere']);
+
+  // In the kitchen, then a minute re-checking the network (state unknown, channel only) and one with no Wi-Fi
+  // reading: still the kitchen, and no change listed. Then away, then back on the wire.
+  const seq = [['home', wifi(36)], ['unknown', wifi(36)], ['home', null], ['home', wifi(36)], ['away', wifi(36)], ['home', { link: 'wired' }]];
+  const rows2 = seq.map((_, i) => minute(i, { batch: `aaaaaaaaaaaa:${100 + i}` }));
+  const readings2 = new Map([['aaaaaaaaaaaa', seq.map(([state, w], i) => ({ t: T + i * 60 + 60, batch: rows2[i].batch, state, wifi: w }))]]);
+  const h = roomHistory({ ...base, binS: 60, roomId: 'r2', minutes: rows2, readings: readings2 });
+  assert.deepEqual(h.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['here', 'here', 'here', 'here', 'elsewhere', 'elsewhere']);
+  assert.deepEqual(h.devices[0].moves.map((m) => [m.t - T, m.kind, m.accessPoint ?? null]), [[300, 'away', null], [360, 'wired', null]]);
+
+  // From home on an access point that isn't in the list: its home room, like the live card, and listed as a change.
+  const seq3 = [['home', wifi(36)], ['home', wifi(11)]];
+  const rows3 = seq3.map((_, i) => minute(i, { batch: `aaaaaaaaaaaa:${200 + i}` }));
+  const readings3 = new Map([['aaaaaaaaaaaa', seq3.map(([state, w], i) => ({ t: T + i * 60 + 60, batch: rows3[i].batch, state, wifi: w }))]]);
+  const up = roomHistory({ ...base, binS: 60, roomId: 'r1', minutes: rows3, readings: readings3 });
+  assert.deepEqual(up.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['elsewhere', 'here']);
+  assert.deepEqual(up.devices[0].moves.map((m) => [m.kind, m.accessPoint, m.room]), [['wifi', null, 'Upstairs']]);
 });

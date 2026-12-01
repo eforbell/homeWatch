@@ -23,8 +23,7 @@ const { ReportError, createReports } = require('./lib/report');
 const { createSettings } = require('./lib/settings');
 const { createTopology } = require('./lib/topology');
 const { createProbeIngest } = require('./lib/probe-ingest');
-const { WINDOW_S: ROOMS_WINDOW_S, roomsView } = require('./lib/rooms');
-const iv = require('./lib/intervals');
+const { WINDOW_S: ROOMS_WINDOW_S, internetFrom, roomHistory, roomsView } = require('./lib/rooms');
 const { DEFAULTS: STATUS_DEFAULTS, createStatusTracker } = require('./lib/status');
 const { createSuiteIdentity } = require('./lib/suite-identity');
 const { createPingProbe } = require('./lib/ping-probe');
@@ -234,6 +233,16 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       return sendJson(res, 200, state.restoring ? { ready: false, restoring: true } : { ready: true, ...probes.rooms() });
     }
     const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
+    const roomPath = ROOM_HISTORY_PATH.exec(pathname);
+    if (probes && probes.roomHistory && reading && roomPath) {
+      if (state.restoring) return sendJson(res, 200, { ready: false, restoring: true });
+      let body;
+      try { body = probes.roomHistory({ id: roomPath[1], from: num('from'), to: num('to') }); } catch (error) {
+        console.warn(`[home-watch] a room's history failed: ${error.message}`);
+        return sendJson(res, 500, { error: "Couldn't read this room's history." });
+      }
+      return body ? sendJson(res, 200, { ready: true, ...body }) : sendJson(res, 404, { error: 'No such room.', code: 'no_room' });
+    }
     if (api && pathname === '/api/history' && reading) {
       const body = api.history({ from: num('from'), to: num('to') });
       return sendJson(res, body.error ? 400 : 200, body);
@@ -364,6 +373,7 @@ async function handleProbe(req, res, pathname, { probes, state, suite }) {
   }
 }
 const DEVICE_PATH = /^\/api\/devices\/([0-9a-f]{12})$/;
+const ROOM_HISTORY_PATH = /^\/api\/rooms\/([0-9a-f]{12})\/history$/;
 
 async function handleWrite(req, res, pathname, who, writes) {
   const by = who.local ? 'admin' : (who.name || who.login || null);
@@ -568,7 +578,8 @@ async function main() {
   }
   // The Rooms section's cached view (built below), dropped when the layout changes so a rename shows at once.
   let roomsCache = { at: 0, view: null };
-  const roomsChanged = () => { roomsCache = { at: 0, view: null }; };
+  const historyCache = new Map(); // a room's history per span (see roomHistoryFor)
+  const roomsChanged = () => { roomsCache = { at: 0, view: null }; historyCache.clear(); };
   const writes = {
     notes: (query) => notes.list(query),
     addNote: async (body, { by }) => {
@@ -649,23 +660,37 @@ async function main() {
   const rooms = () => {
     const at = Date.now() / 1000;
     if (roomsCache.view && at - roomsCache.at < 15) return roomsCache.view;
-    const result = collector.latest();
-    // The house internet as the banner judges it: impaired time inside internet incidents (a blip shorter than an
-    // incident marks no room).
-    const spans = result ? iv.normalize(result.incidents.filter((i) => i.type === 'internet').map((i) => [i.start, i.closedAt ?? result.now])) : [];
-    const internetNow = result
-      ? { impaired: iv.intersect(result.quorum.impaired, spans), known: iv.subtract([[result.from, result.now]], result.quorum.unknown) }
-      : null;
     const { intervalsS, spikeMs } = probeSettings();
     const view = roomsView({ layout: topology.describe({ full: true }), minutes: ingest.minutes({ from: at - ROOMS_WINDOW_S, to: at }),
-      live: (id) => ingest.status(id), internet: internetNow, now: at, intervalsS, spikeMs });
+      live: (id) => ingest.status(id), internet: internetFrom(collector.latest()), now: at, intervalsS, spikeMs });
     roomsCache = { at, view };
+    return view;
+  };
+  // A room's detail strips. The page asks for the house strip's own span, so the axes match; the answer is kept
+  // 30 s per span. Bins are a minute for an hour's view, five minutes for a day's.
+  const roomHistoryFor = ({ id, from, to }) => {
+    const at = Date.now() / 1000;
+    const layout = topology.describe({ full: true });
+    if (!layout.rooms.some((r) => r.id === id)) return null;
+    // Within the probe data kept (a day's backlog plus phase 2's 30 days of minutes), and never in the future.
+    if (!Number.isFinite(to) || to > at + 60 || to < at - 30 * 86400) to = at;
+    const span = Number.isFinite(from) && from < to ? Math.min(Math.max(to - from, 600), 48 * 3600) : 24 * 3600;
+    from = to - span;
+    const key = `${id}|${Math.round(from)}|${Math.round(to)}`;
+    const hit = historyCache.get(key);
+    if (hit && at - hit.at < 30) return hit.view;
+    const { intervalsS, spikeMs } = probeSettings();
+    const view = roomHistory({ layout, roomId: id, from, to, binS: span <= 2 * 3600 ? 60 : 300,
+      minutes: ingest.minutes({ from, to }), readings: ingest.readings({ from: from - 600, to: to + 600 }), intervalsS, spikeMs });
+    for (const [k, v] of historyCache) if (at - v.at >= 30) historyCache.delete(k);
+    if (historyCache.size < 50) historyCache.set(key, { at, view });
     return view;
   };
   homeServerLan(gatewayAddress); // a bad HOME_SERVER_LAN refuses to start
   lanAddress();
   const probes = {
     rooms,
+    roomHistory: roomHistoryFor,
     authenticate: (token) => topology.authenticate(token),
     enroll: async (body) => {
       const result = await store.queue(async () => topology.enroll(body));
