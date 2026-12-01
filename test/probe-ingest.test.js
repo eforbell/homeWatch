@@ -299,3 +299,26 @@ test('the probe files are served as plain text by name only', async () => {
     server.close();
   }
 });
+
+test("readings: each report's state and Wi-Fi link by receive time, shown fields only, and again after a reload", () => {
+  const dir = tmp();
+  const clock = { t: T + 90 };
+  const { ingest } = make(dir, clock);
+  const OTHER = '0123456789ab';
+  const wifi = (channel) => ({ t: 1, link: 'wifi', channel, band: '5', rssiDbm: -61, noiseDbm: -90, txRateMbps: 866, phy: '11ax', bssid: '02:00:5e:10:00:09' });
+  ingest.receive({ device: DEV, body: report(1, [minute(T)], { wifi: wifi(149) }) });
+  clock.t = T + 150;
+  ingest.receive({ device: OTHER, body: report(1, [], { wifi: { link: 'wired' } }) });
+  clock.t = T + 210;
+  ingest.receive({ device: DEV, body: report(2, [], { state: 'unknown', wifi: wifi(36) }) });
+  const got = ingest.readings({ from: T, to: T + 300 });
+  assert.deepEqual(got.get(DEV), [
+    { t: T + 90, state: 'home', wifi: { link: 'wifi', band: '5', channel: 149, bssid: '02:00:5e:10:00:09', rssiDbm: -61 } },
+    { t: T + 210, state: 'unknown', wifi: { link: 'wifi', band: '5', channel: 36, bssid: '02:00:5e:10:00:09', rssiDbm: -61 } },
+  ]);
+  assert.equal(got.get(OTHER)[0].wifi.link, 'wired');
+  assert.deepEqual(ingest.readings({ from: T + 100, to: T + 200 }).get(DEV), undefined, 'only reports received in the span');
+  assert.equal(ingest.readings({ from: T + 200, to: T + 300 }).get(DEV).length, 1);
+  const again = make(dir, clock).ingest;
+  assert.deepEqual(again.readings({ from: T, to: T + 300 }).get(DEV), got.get(DEV));
+});
