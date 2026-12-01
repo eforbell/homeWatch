@@ -206,6 +206,8 @@ test('a device is placed in the room of the access point it is near, else its ho
   // The room it usually lives in says where it is, instead of "no probe yet".
   assert.deepEqual(moved.rooms[0].elsewhere, [{ name: 'Mac mini', room: 'Main floor' }]);
   assert.deepEqual(moved.rooms[1].elsewhere, []);
+  // Whether a room has a history to show: a probe lives there, wherever it is now.
+  assert.deepEqual(moved.rooms.map((r) => r.homed), [1, 0]);
   assert.equal('homeRoomId' in moved.rooms[1].devices[0], false);
   // Re-checking the network (state unknown): no channel match, so its home room.
   const unsure = view({ layout: layout({ rooms, accessPoints: aps }), live: heard({ state: 'unknown', wifi: { t: NOW - 20, link: 'wifi', channel: 36, band: '5' } }) });

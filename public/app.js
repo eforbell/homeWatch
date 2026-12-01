@@ -891,7 +891,11 @@
     card.classList.remove('hidden');
     // Rebuilding the cards would drop keyboard focus from a History button: put it back on the same room's.
     const focused = document.activeElement?.classList?.contains('room-more') ? document.activeElement.dataset.room : null;
-    $('rooms').replaceChildren(...body.rooms.map((room) => {
+    // Rooms with something to show come first, as cards; rooms with no probe at all share one line at the end.
+    const bare = (room) => room.status === 'empty' && !(room.elsewhere || []).length && !room.homed && room.id;
+    const shown = body.rooms.filter((room) => !bare(room));
+    const empty = body.rooms.filter(bare);
+    $('rooms').replaceChildren(...shown.map((room) => {
       const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
       const head = el('div', { class: 'room-head' });
       // A list, so a screen reader says the pills apart ("Laggy Wi-Fi", "Slow internet").
@@ -908,7 +912,8 @@
         list.append(...room.devices.map((d) => roomDevice(d, body)));
         node.append(list);
       }
-      if (room.id) {
+      // A history only where there's one to show: a probe lives here or is measuring here.
+      if (room.id && (room.devices.length || room.homed)) {
         const open = openRoom === room.id;
         const more = el('button', { type: 'button', class: 'btn-text room-more', 'data-room': room.id, 'aria-expanded': String(open), 'aria-controls': 'room-history' },
           open ? 'Hide the history' : `History, ${rangeWords()}`);
@@ -923,6 +928,11 @@
       }
       return node;
     }));
+    if (empty.length) {
+      const names = empty.map((room) => room.name).join(', ');
+      $('rooms').append(el('p', { class: 'fine rooms-empty' },
+        `No probe yet: ${names}.${me.canAddDevice ? ' Add one under Add a device.' : ''}`));
+    }
     if (focused) $('rooms').querySelector(`.room-more[data-room="${CSS.escape(focused)}"]`)?.focus();
   }
 
