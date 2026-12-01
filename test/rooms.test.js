@@ -88,12 +88,36 @@ test('room status words', () => {
   assert.equal(status({ live: heard({ state: 'unknown' }), minutes: fifteen({ spikes: 30 }) }), 'spiky');
   assert.equal(status({ live: () => null }), 'quiet');
   assert.equal(status({ minutes: [] }), 'quiet');
+  // Under 5 minutes measured in the window (a Mac waking for its mail, or going to sleep): too little to judge,
+  // however laggy those few minutes were.
+  const brief = fifteen({ spikes: 30 }).slice(-4);
+  assert.equal(status({ minutes: brief }), 'few');
+  assert.equal(status({ minutes: fifteen({ spikes: 30 }).slice(-5) }), 'spiky', 'five minutes is enough');
+  assert.equal(view().minMinutes, 5);
+  // Too little to say the connection was steady, even while the internet stalled (the page adds the stall).
+  assert.equal(status({ minutes: brief, internet: { impaired: [[NOW - 100, NOW - 60]], known: steady.known } }), 'few');
   // A room with no probe.
   assert.equal(view({ layout: layout({ devices: [] }) }).rooms[0].status, 'empty');
   // No analysis yet: the internet half is unknown, not impaired.
   const v = view({ internet: null });
   assert.equal(v.internet, null);
   assert.equal(v.rooms[0].status, 'smooth');
+});
+
+test('a probe with too little data neither makes a room laggy nor counts in its totals', () => {
+  const devices = [{ id: 'aaaaaaaaaaaa', name: 'Mac mini', kind: 'room', platform: 'macos', homeRoomId: 'r1', status: 'active' },
+    { id: 'bbbbbbbbbbbb', name: 'MacBook Air', kind: 'room', platform: 'macos', homeRoomId: 'r1', status: 'active' }];
+  const v = view({ layout: layout({ devices }), minutes: [...fifteen(), ...fifteen({ device: 'bbbbbbbbbbbb', spikes: 30 }).slice(-2)] });
+  assert.equal(v.rooms[0].status, 'smooth');
+  assert.equal(v.rooms[0].house.minutes, 15, 'the brief probe is left out of the room\'s totals');
+  assert.equal(v.rooms[0].devices[1].house.minutes, 2, 'its own numbers are still shown');
+  // The same when the brief one is a visitor from another room (placed here by its access point).
+  const rooms = [{ id: 'r1', name: 'Upstairs' }, { id: 'r2', name: 'Main floor' }];
+  const aps = [{ id: 'a1', name: 'Hallway mesh', roomId: 'r1', bssids: [], channels: [{ channel: 149, band: '5' }] }];
+  const visitor = [devices[0], { ...devices[1], homeRoomId: 'r2' }];
+  const live = (id) => ({ state: 'home', lastHeard: NOW - 30, wifi: id === 'bbbbbbbbbbbb' ? { t: NOW - 20, link: 'wifi', channel: 149, band: '5' } : null });
+  const w = view({ layout: layout({ devices: visitor, rooms, accessPoints: aps }), live, minutes: [...fifteen(), ...fifteen({ device: 'bbbbbbbbbbbb', spikes: 30 }).slice(-2)] });
+  assert.deepEqual([w.rooms[0].status, w.rooms[0].devices.map((d) => d.name)], ['smooth', ['Mac mini', 'MacBook Air']]);
 });
 
 test('a room adds its devices; one spiky device makes it spiky; devices elsewhere are placed', () => {
@@ -240,6 +264,7 @@ test("a room's history: each device's bins here or elsewhere, its access-point c
   assert.deepEqual(laptop.points.map((p) => (p.elsewhere ? 'elsewhere' : p.clean ? 'clean' : 'spiky')),
     ['spiky', 'clean', 'clean', 'clean', 'elsewhere', 'elsewhere']);
   assert.equal(laptop.points[0].spikes, 30);
+  assert.equal(laptop.points[0].spikeShare, 0.02, 'the page marks a stretch laggy by its share, not by one slow reply');
   assert.equal(laptop.points[1].medianMs > 0, true);
   assert.deepEqual(laptop.moves, [{ t: T + 20 * 60 + 62, kind: 'wifi', accessPoint: 'Kitchen mesh', room: 'Main floor' }]);
   // Removed, but it measured here in the span: its row stays.

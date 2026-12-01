@@ -556,6 +556,16 @@ A **Rooms** section below the internet section, visible to everyone:
   for a few seconds after a change) still counts as reporting; `away` and `new_router` don't. Everyone sees each
   device's band, signal word and access point name; channel numbers stay parent-only, like the access points'.
 
+  Tuned from the first day's data: a room card stamps **one pill per trouble**, so the room's own connection
+  and the house internet read apart: **Laggy Wi-Fi** (slow or jumpy replies) or **Wi-Fi dropouts** (lost replies,
+  gaps; "connection" for a wired probe), and **Slow internet**, either or both; otherwise one pill (Smooth, Quiet,
+  Not enough data, No probe). Sentences give counts ("3 of 143 replies took over 100 ms, usually 16 ms") rather
+  than shares. A probe must have measured **5 of
+  the 15 minutes** to be judged: a Mac waking for a moment to fetch mail, or dozing off, reads **Not enough data**
+  instead of a verdict on a few hundred pings, and is left out of the room's totals. In the history strips, a
+  stretch is marked laggy only when its slow replies cross the 2% line (the house's Wi-Fi had about 1% over
+  100 ms as a baseline, so marking any slow reply lit up every stretch).
+
 - **Tap a room** for the detail: each device's 24 h strip of round trips and spikes, drawn on the same time axis
   as the house internet strip, with access-point changes marked ("moved to Hallway mesh at 9:14 pm").
 
