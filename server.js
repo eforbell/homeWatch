@@ -197,8 +197,8 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
     if (pathname === '/api/me' && reading) {
       return sendJson(res, 200, who.local
         // The page can't know ADMIN_TOKEN (it's for API clients), so in local mode the page never offers changes.
-        ? { mode: 'local', canWrite: false, name: null, role: null }
-        : { mode: 'tailnet', canWrite: who.role === 'parent', name: who.name ?? null, role: who.role ?? null });
+        ? { mode: 'local', canWrite: false, canAddDevice: false, name: null, role: null }
+        : { mode: 'tailnet', canWrite: who.role === 'parent', canAddDevice: true, name: who.name ?? null, role: who.role ?? null });
     }
     if (writes && reading && pathname === '/api/notes') {
       const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
@@ -389,7 +389,12 @@ async function handleWrite(req, res, pathname, who, writes) {
       return sendJson(res, result.code === 'stale' ? 409 : result.error ? 400 : 200, result);
     }
     if (writes.topology && pathname === '/api/devices/code' && req.method === 'POST') {
-      const result = await writes.deviceCode(await readJson(req), { by });
+      const body = await readJson(req);
+      // Anyone in the household may add a room probe (their own computer); a second monitor is a parent's.
+      if (!who.local && who.role !== 'parent' && (!body || body.kind !== 'room')) {
+        return sendJson(res, 403, { error: 'A parent adds a second monitor.', code: 'parent_only' });
+      }
+      const result = await writes.deviceCode(body, { by });
       return sendJson(res, result.error ? 400 : 201, result);
     }
     const device = DEVICE_PATH.exec(pathname);

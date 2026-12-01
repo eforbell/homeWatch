@@ -97,7 +97,7 @@ test('local mode is read-only unless ADMIN_TOKEN is set and sent', async () => {
   try {
     delete process.env.ADMIN_TOKEN;
     await withServer({ writes: writesFor(tmp()) }, async (call) => {
-      assert.deepEqual((await call('GET', '/api/me')).json(), { mode: 'local', canWrite: false, name: null, role: null });
+      assert.deepEqual((await call('GET', '/api/me')).json(), { mode: 'local', canWrite: false, canAddDevice: false, name: null, role: null });
       assert.equal((await call('POST', '/api/notes', JSON_HEADERS, { text: 'x' })).status, 403);
     });
     process.env.ADMIN_TOKEN = 'a-long-local-token';
@@ -122,8 +122,9 @@ test("tailnet mode: a parent adds notes and changes settings; a kid reads them a
   const parent = { 'x-sovereign-user-id': 'u-p', 'x-sovereign-login': 'p@example.com', origin: ORIGIN, ...JSON_HEADERS };
   const kid = { 'x-sovereign-user-id': 'u-k', 'x-sovereign-login': 'k@example.com', origin: ORIGIN, ...JSON_HEADERS };
   await withServer({ suite: createSuiteIdentity(env, { reader }), writes: writesFor(tmp()) }, async (call) => {
-    assert.deepEqual((await call('GET', '/api/me', parent)).json(), { mode: 'tailnet', canWrite: true, name: 'Parent', role: 'parent' });
+    assert.deepEqual((await call('GET', '/api/me', parent)).json(), { mode: 'tailnet', canWrite: true, canAddDevice: true, name: 'Parent', role: 'parent' });
     assert.equal((await call('GET', '/api/me', kid)).json().canWrite, false);
+    assert.equal((await call('GET', '/api/me', kid)).json().canAddDevice, true, 'anyone can add their own computer');
     const added = await call('POST', '/api/notes', parent, { text: 'Tech visit booked' });
     assert.equal(added.status, 201);
     assert.equal(added.json().note.by, 'Parent');
