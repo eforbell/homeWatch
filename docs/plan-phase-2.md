@@ -545,6 +545,14 @@ A **Rooms** section below the internet section, visible to everyone:
   - **Spiky + internet**: both.
   - **Quiet**: none of the room's probes has reported in the last 5 minutes (devices off, asleep or away).
 
+  As built (slice 8a): "clean" for a room probe is the Check my connection rule plus loss: over the 15 minutes, no
+  gap of a second or more, spikes under 2% of **answered** round trips, jitter under 10 ms, and **under 2% of sends
+  lost** (a probe that loses every tenth ping isn't smooth, though no single gap reaches a second). "The house
+  internet is impaired" means impaired time inside a phase 1 **internet incident** in the same 15 minutes, so a
+  blip too short to be an incident doesn't mark every room. A device in state `unknown` (re-checking the network
+  for a few seconds after a change) still counts as reporting; `away` and `new_router` don't. Everyone sees each
+  device's band, signal word and access point name; channel numbers stay parent-only, like the access points'.
+
 - **Tap a room** for the detail: each device's 24 h strip of round trips and spikes, drawn on the same time axis
   as the house internet strip, with access-point changes marked ("moved to Hallway mesh at 9:14 pm").
 - **Check my connection** is a button at the top of the section, so it's one tap from the household banner.

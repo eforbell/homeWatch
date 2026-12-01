@@ -763,6 +763,100 @@
     } catch (error) { say('note-msg', error.message, true); }
   });
 
+  // ── Rooms ────────────────────────────────────────────────────────────────────────────────────────────
+  const ROOM_WORDS = { smooth: 'Smooth', spiky: 'Spiky', internet: 'Internet', spiky_internet: 'Spiky + internet', quiet: 'Quiet', empty: 'No probe' };
+  const ROOM_TONES = { smooth: 'ok', spiky: 'warn', internet: 'warn', spiky_internet: 'bad', quiet: 'off', empty: 'off' };
+  const pct = (share) => `${(share * 100).toFixed(share > 0 && share < 0.1 ? 1 : 0)}%`;
+  // How long ago, in the unit that reads best (a probe may have been off for days).
+  function ago(s) {
+    if (s < 90) return `${Math.max(0, Math.round(s))} s`;
+    if (s < 90 * 60) return `${Math.round(s / 60)} min`;
+    if (s < 48 * 3600) return `${Math.round(s / 3600)} h`;
+    return `${Math.round(s / 86400)} days`;
+  }
+
+  // What made a connection not clean, worst first, in words.
+  function troubles(h, body) {
+    const out = [];
+    if (h.gapS >= body.clean.gapS) out.push(`a ${secs(h.gapS)} gap`);
+    if (h.spikeShare >= body.clean.spikeShare) out.push(`${pct(h.spikeShare)} of round trips over ${body.spikeMs} ms`);
+    if (h.jitterMs != null && h.jitterMs >= body.clean.jitterMs) out.push(`jitter ${ms(h.jitterMs)}`);
+    if (h.lossShare >= body.clean.lossShare) out.push(`${pct(h.lossShare)} lost`);
+    return out;
+  }
+
+  function roomSentence(room, body) {
+    const stalled = body.internet ? `the house internet stalled for ${secs(body.internet.impairedS)}` : '';
+    // Without the internet's own readings yet, nothing is claimed about it.
+    const steadyInternet = body.internet ? ', while the house internet was steady' : '';
+    const worst = room.devices.filter((d) => d.reporting && d.house && !d.house.clean)
+      .sort((a, b) => b.house.spikeShare - a.house.spikeShare)[0];
+    const why = worst ? troubles(worst.house, body).join(', ') : '';
+    const who = worst && room.devices.filter((d) => d.reporting).length > 1 ? ` on ${worst.name}` : '';
+    switch (room.status) {
+      case 'smooth': return 'Steady connection to the house.';
+      case 'spiky': return `Spiky connection to the house${who}: ${why}${steadyInternet}. That's usually Wi-Fi.`;
+      case 'internet': return `The connection to the house was steady, but ${stalled}.`;
+      case 'spiky_internet': return `Both: a spiky connection to the house${who} (${why}), and ${stalled}.`;
+      case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
+      default: return me.canWrite ? 'No probe in this room yet: add one under Rooms and devices.' : 'No probe in this room yet.';
+    }
+  }
+
+  function connectionLine(h) {
+    if (!h) return 'nothing measured yet';
+    return [`median ${ms(h.medianMs)}`, `jitter ${ms(h.jitterMs)}`, `${h.spikes} spike${h.spikes === 1 ? '' : 's'}`, `${pct(h.lossShare)} lost`].join(' · ');
+  }
+
+  function roomDevice(d, body) {
+    const node = el('li', { class: 'room-device' });
+    node.append(el('span', { class: 'room-device-name' }, d.usuallyIn ? `${d.name} (usually in ${d.usuallyIn})` : d.name));
+    const parts = [];
+    // Times against the server's clock, not this device's.
+    const heard = d.lastHeard ? `last heard ${ago(body.generatedAt - d.lastHeard)} ago` : 'not heard from yet';
+    if (!d.reporting) {
+      parts.push(d.state === 'away' ? `away from home, ${heard}` : d.state === 'new_router' ? 'sees a different router' : heard);
+    } else {
+      if (d.link === 'wired') parts.push('wired');
+      else if (d.link === 'wifi') {
+        parts.push(['Wi-Fi', d.band ? `${d.band} GHz` : null, d.signal ? `${d.signal.toLowerCase()} signal` : null].filter(Boolean).join(', '));
+      }
+      if (d.accessPoint) parts.push(`near ${d.accessPoint}`);
+      parts.push(connectionLine(d.house));
+      if (d.house && !d.house.clean) node.classList.add('is-warn');
+    }
+    node.append(el('span', { class: 'room-device-detail' }, parts.join(' · ')));
+    return node;
+  }
+
+  function renderRooms(body) {
+    const card = $('rooms-card');
+    if (!body.ready || !body.rooms.length) { card.classList.add('hidden'); return; }
+    card.classList.remove('hidden');
+    $('rooms').replaceChildren(...body.rooms.map((room) => {
+      const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
+      const head = el('div', { class: 'room-head' });
+      head.append(el('h3', { class: 'room-name' }, room.name ?? 'No room set'), el('span', { class: 'room-word' }, ROOM_WORDS[room.status] || room.status));
+      node.append(head, el('p', { class: 'room-sentence' }, roomSentence(room, body)));
+      // The room's own totals only when they add up more than one device (otherwise the device line says it).
+      if (room.house && room.status !== 'quiet' && room.devices.filter((d) => d.reporting && d.house).length > 1) {
+        node.append(el('p', { class: 'room-numbers' }, `All together: ${connectionLine(room.house)}`));
+      }
+      if (room.devices.length) {
+        const list = el('ul', { class: 'room-devices' });
+        list.append(...room.devices.map((d) => roomDevice(d, body)));
+        node.append(list);
+      }
+      return node;
+    }));
+  }
+
+  async function refreshRooms() {
+    try { renderRooms(await getJson('api/rooms')); } catch (error) {
+      console.warn('Home Watch: refreshing the rooms failed; the next pass will try again.', error);
+    }
+  }
+
   // ── Refresh ──────────────────────────────────────────────────────────────────────────────────────────
   async function refreshStatus() {
     try { renderStatus(await getJson('api/status')); } catch (error) {
@@ -802,18 +896,23 @@
   // One pair of timers at most, running only while the page is visible (a preloaded or background tab doesn't poll).
   let fast = null;
   let slow = null;
+  let roomsTimer = null;
   function stop() {
     clearInterval(fast);
     clearInterval(slow);
+    clearInterval(roomsTimer);
     fast = null;
     slow = null;
+    roomsTimer = null;
   }
   function start() {
     stop();
-    refreshStatus();
+    // The internet section first; the rooms load after it and never delay it.
+    refreshStatus().then(refreshRooms);
     refreshSlow();
     fast = setInterval(refreshStatus, 2000);
     slow = setInterval(refreshSlow, 60000);
+    roomsTimer = setInterval(refreshRooms, 30000);
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else start(); });
   loadMe();
