@@ -8,6 +8,7 @@
   const SVG = 'http://www.w3.org/2000/svg';
   let timezone = undefined;
   let hours = 24;
+  let lastSeries = null; // the house strip's data, for the room detail's shared time axis
 
   const LABELS = { 'lan-gateway': 'Router', 'isp-first-hop': 'ISP first hop', dns: 'DNS', web: 'Websites' };
   const VERDICTS = {
@@ -148,6 +149,7 @@
 
   // ── The latency strip ────────────────────────────────────────────────────────────────────────────────
   function renderStrip(body) {
+    lastSeries = body;
     // Drawn at the element's own width, so the axis text is never stretched.
     const W = Math.max(280, Math.round($('strip').clientWidth || 600));
     const H = 160;
@@ -808,7 +810,12 @@
       case 'internet': return `The connection to the house was steady, but ${stalled}.`;
       case 'spiky_internet': return `Both: a spiky connection to the house${who} (${why}), and ${stalled}.`;
       case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away).`;
-      default: return me.canAddDevice ? 'No probe in this room yet: add one under Add a device.' : 'No probe in this room yet.';
+      default: {
+        // Its probe is measuring from another room right now (a laptop carried downstairs).
+        const away = room.elsewhere || [];
+        if (away.length) return `No probe here right now: ${away.map((d) => `${d.name} is measuring from ${d.room || 'another room'}`).join('; ')}.`;
+        return me.canAddDevice ? 'No probe in this room yet: add one under Add a device.' : 'No probe in this room yet.';
+      }
     }
   }
 
@@ -842,6 +849,8 @@
     const card = $('rooms-card');
     if (!body.ready || !body.rooms.length) { card.classList.add('hidden'); return; }
     card.classList.remove('hidden');
+    // Rebuilding the cards would drop keyboard focus from a History button: put it back on the same room's.
+    const focused = document.activeElement?.classList?.contains('room-more') ? document.activeElement.dataset.room : null;
     $('rooms').replaceChildren(...body.rooms.map((room) => {
       const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
       const head = el('div', { class: 'room-head' });
@@ -856,12 +865,170 @@
         list.append(...room.devices.map((d) => roomDevice(d, body)));
         node.append(list);
       }
+      if (room.id) {
+        const open = openRoom === room.id;
+        const more = el('button', { type: 'button', class: 'btn-text room-more', 'data-room': room.id, 'aria-expanded': String(open), 'aria-controls': 'room-history' },
+          open ? 'Hide the history' : `History, ${rangeWords()}`);
+        more.addEventListener('click', () => toggleRoom(room.id));
+        node.append(more);
+        if (open) {
+          node.classList.add('is-open');
+          const box = el('div', { id: 'room-history', 'aria-live': 'polite' });
+          box.append(historyNode || el('p', { class: 'fine room-history' }, 'Loading…'));
+          node.append(box);
+        }
+      }
       return node;
     }));
+    if (focused) $('rooms').querySelector(`.room-more[data-room="${CSS.escape(focused)}"]`)?.focus();
   }
 
+  // ── A room's history (tap a room) ────────────────────────────────────────────────────────────────────
+  // Each probe's connection to the house over the house strip's own span, under a thin copy of the house internet
+  // strip, so a spike in a room can be lined up with a stall of the house's. One room open at a time; it stays open
+  // across the 30 s refreshes and is fetched again with the charts (every minute) or when the range changes.
+  let openRoom = null;
+  let historyNode = null;
+  let historyAsked = 0;
+  const rangeWords = () => (hours <= 1 ? 'last hour' : 'last 24 hours');
+  function toggleRoom(id) {
+    openRoom = openRoom === id ? null : id;
+    historyNode = null;
+    if (lastRooms) renderRooms(lastRooms);
+    if (openRoom) loadHistory();
+  }
+  // The span is the house strip's: until its data is here, the strip's own load calls this again.
+  async function loadHistory() {
+    const id = openRoom;
+    if (!id || !lastSeries) return;
+    const asked = ++historyAsked;
+    const series = lastSeries;
+    let body = null;
+    let failed = false;
+    try { body = await getJson(`api/rooms/${encodeURIComponent(id)}/history?from=${series.from}&to=${series.to}`); } catch { failed = true; }
+    if (asked !== historyAsked || openRoom !== id) return; // a newer request, or the room was closed
+    // A failed refresh keeps the chart already drawn (it tries again in a minute).
+    if (failed && historyNode && !historyNode.classList.contains('fine')) return;
+    historyNode = failed ? el('p', { class: 'fine room-history' }, "Couldn't load this room's history; it will try again in a minute.")
+      : body.ready ? renderHistory(body, series)
+        : el('p', { class: 'fine room-history' }, 'Home Watch is restoring a backup; the history is back in a minute.');
+    if (lastRooms) renderRooms(lastRooms);
+  }
+
+  const W_HIST = 1000; // the strips are drawn in a fixed box and stretched to the card's width (text stays in HTML)
+  function historyStrip(height, label) {
+    return svg('svg', { class: 'hist-strip', viewBox: `0 0 ${W_HIST} ${height}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': label, height });
+  }
+  function moveWords(m, here) {
+    // A change from another day (the 24 h view crosses midnight) says which.
+    const day = (t) => dayFmt().format(new Date(t * 1000));
+    const at = day(m.t) === day(Date.now() / 1000) ? clock(m.t) : when(m.t);
+    if (m.kind === 'away') return `left home at ${at}`;
+    if (m.kind === 'wired') return `plugged in (wired) at ${at}`;
+    if (!m.accessPoint) return `moved to an access point that isn't in the list at ${at}`;
+    return `moved to ${m.accessPoint}${m.room && m.room !== here ? ` (${m.room})` : ''} at ${at}`;
+  }
+  function renderHistory(body, series) {
+    const wrap = el('div', { class: 'room-history' });
+    const span = body.to - body.from;
+    const x = (t) => ((t - body.from) / span) * W_HIST;
+    const bw = (body.binS / span) * W_HIST;
+
+    // The house internet, from the strip above (only when it covers the same span).
+    if (series && Math.abs(series.from - body.from) < 60 && Math.abs(series.to - body.to) < 60) {
+      const H = 12;
+      const stalls = series.points.filter((p) => p.impairedS > 0).length;
+      const house = historyStrip(H, stalls ? `House internet: stalled in ${stalls} minutes` : 'House internet: no stalls');
+      house.append(svg('rect', { class: 'hist-none', x: 0, y: 0, width: W_HIST, height: H }));
+      const w = (60 / span) * W_HIST;
+      for (const p of series.points) {
+        if (p.knownS < 1) continue;
+        const cls = p.impairedS > 0 ? 'hist-stall' : 'hist-ok';
+        house.append(svg('rect', { class: cls, x: x(p.t).toFixed(2), y: 0, width: (w + 0.5).toFixed(2), height: H }));
+      }
+      const row = el('div', { class: 'hist-row' });
+      row.append(el('div', { class: 'hist-label' }, 'House internet'), house);
+      wrap.append(row);
+    }
+
+    // Each probe: the typical round trip to the house (log scale, 1 ms to 1 s), spikes on top, loss underneath,
+    // hatched where it was measuring from another room, empty where it wasn't measuring.
+    const H = 44;
+    const y = (v) => H - 4 - (Math.log10(Math.min(Math.max(v, 1), 1000)) / 3) * (H - 10);
+    if (!body.devices.length) wrap.append(el('p', { class: 'fine' }, `No probe measured from here in the ${rangeWords()}.`));
+    for (const d of body.devices) {
+      const here = d.points.filter((p) => !p.elsewhere && p.medianMs != null);
+      const spiky = here.filter((p) => p.spikes > 0).length;
+      const lossy = here.filter((p) => p.lossShare >= body.clean.lossShare || p.gapS >= body.clean.gapS).length;
+      const summary = here.length
+        ? `${d.name}: measured here for ${ago(here.length * body.binS)}${spiky ? `, spikes in ${ago(spiky * body.binS)} of it` : ''}${lossy ? `, losses in ${ago(lossy * body.binS)}` : ''}`
+        : `${d.name}: nothing measured here`;
+      const strip = historyStrip(H, summary);
+      strip.append(svg('rect', { class: 'hist-none', x: 0, y: 0, width: W_HIST, height: H }));
+      for (const g of [1, 10, 100]) strip.append(svg('line', { class: 'hist-grid', x1: 0, x2: W_HIST, y1: y(g), y2: y(g) }));
+      const segments = [];
+      let current = [];
+      let prevT = null;
+      for (const p of d.points) {
+        const x0 = x(p.t);
+        if (p.elsewhere) strip.append(svg('rect', { class: 'hist-elsewhere', x: x0.toFixed(2), y: 0, width: (bw + 1).toFixed(2), height: H }));
+        if (p.elsewhere || p.medianMs == null || (prevT != null && p.t - prevT > body.binS)) { if (current.length) segments.push(current); current = []; }
+        if (!p.elsewhere && p.medianMs != null) {
+          strip.append(svg('rect', { class: 'hist-measured', x: x0.toFixed(2), y: 0, width: (bw + 1).toFixed(2), height: H })); // + 1: no seams between bins
+          if (p.spikes > 0) strip.append(svg('rect', { class: 'hist-spike', x: x0.toFixed(2), y: 0, width: Math.max(bw, 1.5).toFixed(2), height: 5 }));
+          if (p.lossShare >= body.clean.lossShare || p.gapS >= body.clean.gapS) {
+            strip.append(svg('rect', { class: 'hist-loss', x: x0.toFixed(2), y: H - 4, width: Math.max(bw, 1.5).toFixed(2), height: 4 }));
+          }
+          current.push([x0, y(p.medianMs)]);
+        }
+        prevT = p.t;
+      }
+      if (current.length) segments.push(current);
+      // A lone bin is a short dash, so it still shows.
+      // Each point at its bin's centre; a lone bin is a dash across the bin, so it still shows.
+      const pt = ([px, py]) => `${(px + bw / 2).toFixed(1)},${py.toFixed(1)}`;
+      strip.append(svg('path', { class: 'hist-line', d: segments.map((seg) => (seg.length === 1
+        ? `M${seg[0][0].toFixed(1)},${seg[0][1].toFixed(1)}h${Math.max(bw, 3).toFixed(1)}` : `M${seg.map(pt).join('L')}`)).join(' ') }));
+      for (const m of d.moves) {
+        const line = svg('line', { class: 'hist-move', x1: x(m.t), x2: x(m.t), y1: 0, y2: H });
+        const title = svg('title');
+        title.textContent = moveWords(m, body.room.name);
+        line.append(title);
+        strip.append(line);
+      }
+      const name = `${d.name}${d.removed ? ' (removed)' : d.usuallyHere ? '' : ' (visiting)'}`;
+      const row = el('div', { class: 'hist-row' });
+      row.append(el('div', { class: 'hist-label' }, name), strip);
+      if (d.moves.length) {
+        const shown = d.moves.slice(-4).map((m) => moveWords(m, body.room.name));
+        const more = d.moves.length > 4 ? `${d.moves.length - 4} earlier changes; ` : '';
+        row.append(el('p', { class: 'hist-moves' }, `${more}${shown.join('; ')}.`));
+      }
+      wrap.append(row);
+    }
+
+    // The shared time axis.
+    const axis = el('div', { class: 'hist-axis', 'aria-hidden': 'true' });
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i += 1) {
+      const tick = el('span', {}, clock(body.from + (span * i) / ticks));
+      tick.style.left = `${(i / ticks) * 100}%`;
+      axis.append(tick);
+    }
+    wrap.append(axis);
+    wrap.append(el('p', { class: 'fine hist-legend' },
+      'Line: typical round trip to the house (1 ms to 1 s). Orange: spikes. Red: lost replies. Gray band: measuring from another room. Pale: off, asleep or away.'));
+    return wrap;
+  }
+
+  let lastRooms = null;
   async function refreshRooms() {
-    try { renderRooms(await getJson('api/rooms')); } catch (error) {
+    try {
+      lastRooms = await getJson('api/rooms');
+      // The open room was deleted: close it rather than keep asking for it.
+      if (openRoom && lastRooms.ready && !lastRooms.rooms.some((r) => r.id === openRoom)) { openRoom = null; historyNode = null; }
+      renderRooms(lastRooms);
+    } catch (error) {
       console.warn('Home Watch: refreshing the rooms failed; the next pass will try again.', error);
     }
   }
@@ -891,6 +1058,7 @@
       renderStrip(series);
       renderHeatmap(heat);
       renderIncidents(incidents);
+      loadHistory();
     } catch (error) {
       console.warn('Home Watch: refreshing the charts failed; the next pass will try again.', error);
     }
@@ -899,7 +1067,11 @@
   document.querySelectorAll('.segmented button').forEach((b) => b.addEventListener('click', () => {
     hours = Number(b.dataset.hours);
     document.querySelectorAll('.segmented button').forEach((o) => o.setAttribute('aria-selected', String(o === b)));
-    getJson(`api/series?hours=${hours}`).then(renderStrip).catch(() => {});
+    getJson(`api/series?hours=${hours}`).then((series) => {
+      renderStrip(series);
+      if (lastRooms) renderRooms(lastRooms); // the History buttons name the range
+      loadHistory();
+    }).catch(() => {});
   }));
 
   // One pair of timers at most, running only while the page is visible (a preloaded or background tab doesn't poll).
