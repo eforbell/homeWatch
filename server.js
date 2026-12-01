@@ -163,7 +163,8 @@ function readJson(req, limit = 8192) {
 
 // In local mode nobody is signed in, so a write needs ADMIN_TOKEN (at least 16 characters, sent as X-Admin-Token);
 // without one configured, local mode is read-only. Tailnet mode's gate has already checked the origin, and the parent
-// role for every write but a room probe's code (handleWrite limits that one). The comparison is of SHA-256 digests: equal lengths whatever was sent, so timingSafeEqual never throws.
+// role for every write but a room probe's code (handleWrite limits that one). The comparison is of SHA-256 digests:
+// equal lengths whatever was sent, so timingSafeEqual never throws.
 const MIN_ADMIN_TOKEN = 16;
 function localWriteAllowed(req, env = process.env) {
   const expected = String(env.ADMIN_TOKEN || '');
