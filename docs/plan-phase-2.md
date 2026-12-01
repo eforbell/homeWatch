@@ -380,8 +380,15 @@ afterwards would misplace everything recorded before the jump. So:
 - **An exchange that straddles a clock step is thrown away.** Each of the probe's two timestamps in an exchange
   (sending the report, receiving the reply) carries its epoch; if they differ, the exchange gives no offset. A
   1.5 s step between them would otherwise yield an offset about 750 ms wrong with a small-looking uncertainty.
+- **Epoch numbers are never reused by a device:** a persisted counter, bumped at every start as well as at every
+  step. Home Watch also ignores any offset older than 25 hours, so an old one can't calibrate new data.
+- **A new epoch's data waits for its first exchange.** A report's exchange is about the previous reply, so after an
+  epoch begins the probe sends reports without that epoch's data until an exchange inside the epoch has completed;
+  the report that carries it carries the epoch's first data too. (Data from earlier epochs goes as usual.)
 - An offset applies only to data from **its own epoch**. Data from an epoch with no valid exchange is
   **uncalibrated**: kept, shown with "clock not checked", and never used for second-monitor matching.
+- **The 24-hour rule applies to every kind of device**, the second monitor included.
+
 - Home Watch flags a device's row when its offset is over 2 s, or when it changes epoch.
 
 Minutes are filed by the probe's own clock, corrected by their epoch's offset.
