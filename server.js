@@ -305,8 +305,14 @@ const NOTE_PATH = /^\/api\/notes\/([0-9a-f]{12})$/;
 const PROBE_PATH = /^\/api\/probe\/(enroll|report)$/;
 const PROBE_FILE = /^\/probe\/(macos)\/(install\.sh|uninstall\.sh|home-watch-probe|ledger\.awk)$/;
 const PROBE_BODY_LIMIT = 256 * 1024;
-// Wall time with sub-millisecond precision, for the clock exchange (Date.now() rounds to whole milliseconds).
-const preciseNow = () => (performance.timeOrigin + performance.now()) / 1000;
+// Wall time with sub-millisecond precision, for the clock exchange (Date.now() rounds to whole milliseconds). The
+// precise clock is anchored at start and never jumps, so once the system clock is stepped (chrony correcting it at
+// boot, say) it no longer agrees: then the system clock wins, as everywhere else in Home Watch.
+function preciseNow() {
+  const precise = (performance.timeOrigin + performance.now()) / 1000;
+  const wall = Date.now() / 1000;
+  return Math.abs(precise - wall) < 0.002 ? precise : wall;
+}
 
 // The machine routes: a probe (or the second monitor) enrolling with a one-time code, and reporting with its device
 // token. Not for browsers: no Origin (a browser always sends one on a POST), no navigation, JSON with a Bearer token
