@@ -849,6 +849,8 @@
     const card = $('rooms-card');
     if (!body.ready || !body.rooms.length) { card.classList.add('hidden'); return; }
     card.classList.remove('hidden');
+    // Rebuilding the cards would drop keyboard focus from a History button: put it back on the same room's.
+    const focused = document.activeElement?.classList?.contains('room-more') ? document.activeElement.dataset.room : null;
     $('rooms').replaceChildren(...body.rooms.map((room) => {
       const node = el('article', { class: `room tone-${ROOM_TONES[room.status] || 'off'}` });
       const head = el('div', { class: 'room-head' });
@@ -865,16 +867,20 @@
       }
       if (room.id) {
         const open = openRoom === room.id;
-        const more = el('button', { type: 'button', class: 'btn-text room-more', 'aria-expanded': String(open) }, open ? 'Hide the history' : `History, ${rangeWords()}`);
+        const more = el('button', { type: 'button', class: 'btn-text room-more', 'data-room': room.id, 'aria-expanded': String(open), 'aria-controls': 'room-history' },
+          open ? 'Hide the history' : `History, ${rangeWords()}`);
         more.addEventListener('click', () => toggleRoom(room.id));
         node.append(more);
         if (open) {
           node.classList.add('is-open');
-          node.append(historyNode || el('p', { class: 'fine room-history' }, 'Loading…'));
+          const box = el('div', { id: 'room-history', 'aria-live': 'polite' });
+          box.append(historyNode || el('p', { class: 'fine room-history' }, 'Loading…'));
+          node.append(box);
         }
       }
       return node;
     }));
+    if (focused) $('rooms').querySelector(`.room-more[data-room="${CSS.escape(focused)}"]`)?.focus();
   }
 
   // ── A room's history (tap a room) ────────────────────────────────────────────────────────────────────
@@ -891,20 +897,21 @@
     if (lastRooms) renderRooms(lastRooms);
     if (openRoom) loadHistory();
   }
+  // The span is the house strip's: until its data is here, the strip's own load calls this again.
   async function loadHistory() {
     const id = openRoom;
-    if (!id) return;
+    if (!id || !lastSeries) return;
     const asked = ++historyAsked;
-    const span = lastSeries ? `?from=${lastSeries.from}&to=${lastSeries.to}` : '';
-    let node;
-    try {
-      const body = await getJson(`api/rooms/${encodeURIComponent(id)}/history${span}`);
-      node = body.ready ? renderHistory(body) : el('p', { class: 'fine room-history' }, 'Home Watch is restoring a backup; the history is back in a minute.');
-    } catch {
-      node = el('p', { class: 'fine room-history' }, "Couldn't load this room's history; it will try again in a minute.");
-    }
+    const series = lastSeries;
+    let body = null;
+    let failed = false;
+    try { body = await getJson(`api/rooms/${encodeURIComponent(id)}/history?from=${series.from}&to=${series.to}`); } catch { failed = true; }
     if (asked !== historyAsked || openRoom !== id) return; // a newer request, or the room was closed
-    historyNode = node;
+    // A failed refresh keeps the chart already drawn (it tries again in a minute).
+    if (failed && historyNode && !historyNode.classList.contains('fine')) return;
+    historyNode = failed ? el('p', { class: 'fine room-history' }, "Couldn't load this room's history; it will try again in a minute.")
+      : body.ready ? renderHistory(body, series)
+        : el('p', { class: 'fine room-history' }, 'Home Watch is restoring a backup; the history is back in a minute.');
     if (lastRooms) renderRooms(lastRooms);
   }
 
@@ -913,26 +920,28 @@
     return svg('svg', { class: 'hist-strip', viewBox: `0 0 ${W_HIST} ${height}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': label, height });
   }
   function moveWords(m, here) {
-    const at = clock(m.t);
+    // A change from another day (the 24 h view crosses midnight) says which.
+    const day = (t) => dayFmt().format(new Date(t * 1000));
+    const at = day(m.t) === day(Date.now() / 1000) ? clock(m.t) : when(m.t);
     if (m.kind === 'away') return `left home at ${at}`;
     if (m.kind === 'wired') return `plugged in (wired) at ${at}`;
     if (!m.accessPoint) return `moved to an access point that isn't in the list at ${at}`;
     return `moved to ${m.accessPoint}${m.room && m.room !== here ? ` (${m.room})` : ''} at ${at}`;
   }
-  function renderHistory(body) {
+  function renderHistory(body, series) {
     const wrap = el('div', { class: 'room-history' });
     const span = body.to - body.from;
     const x = (t) => ((t - body.from) / span) * W_HIST;
     const bw = (body.binS / span) * W_HIST;
 
     // The house internet, from the strip above (only when it covers the same span).
-    if (lastSeries && Math.abs(lastSeries.from - body.from) < 60 && Math.abs(lastSeries.to - body.to) < 60) {
+    if (series && Math.abs(series.from - body.from) < 60 && Math.abs(series.to - body.to) < 60) {
       const H = 12;
-      const stalls = lastSeries.points.filter((p) => p.impairedS > 0).length;
+      const stalls = series.points.filter((p) => p.impairedS > 0).length;
       const house = historyStrip(H, stalls ? `House internet: stalled in ${stalls} minutes` : 'House internet: no stalls');
       house.append(svg('rect', { class: 'hist-none', x: 0, y: 0, width: W_HIST, height: H }));
       const w = (60 / span) * W_HIST;
-      for (const p of lastSeries.points) {
+      for (const p of series.points) {
         if (p.knownS < 1) continue;
         const cls = p.impairedS > 0 ? 'hist-stall' : 'hist-ok';
         house.append(svg('rect', { class: cls, x: x(p.t).toFixed(2), y: 0, width: (w + 0.5).toFixed(2), height: H }));
@@ -952,7 +961,7 @@
       const spiky = here.filter((p) => p.spikes > 0).length;
       const lossy = here.filter((p) => p.lossShare >= body.clean.lossShare || p.gapS >= body.clean.gapS).length;
       const summary = here.length
-        ? `${d.name}: measured here for ${secs(here.length * body.binS)}${spiky ? `, spikes in ${secs(spiky * body.binS)} of it` : ''}${lossy ? `, losses in ${secs(lossy * body.binS)}` : ''}`
+        ? `${d.name}: measured here for ${ago(here.length * body.binS)}${spiky ? `, spikes in ${ago(spiky * body.binS)} of it` : ''}${lossy ? `, losses in ${ago(lossy * body.binS)}` : ''}`
         : `${d.name}: nothing measured here`;
       const strip = historyStrip(H, summary);
       strip.append(svg('rect', { class: 'hist-none', x: 0, y: 0, width: W_HIST, height: H }));
@@ -970,13 +979,16 @@
           if (p.lossShare >= body.clean.lossShare || p.gapS >= body.clean.gapS) {
             strip.append(svg('rect', { class: 'hist-loss', x: x0.toFixed(2), y: H - 4, width: Math.max(bw, 1.5).toFixed(2), height: 4 }));
           }
-          current.push(`${(x0 + bw / 2).toFixed(1)},${y(p.medianMs).toFixed(1)}`);
+          current.push([x0, y(p.medianMs)]);
         }
         prevT = p.t;
       }
       if (current.length) segments.push(current);
       // A lone bin is a short dash, so it still shows.
-      strip.append(svg('path', { class: 'hist-line', d: segments.map((seg) => (seg.length === 1 ? `M${seg[0]}h${Math.max(bw, 2).toFixed(1)}` : `M${seg.join('L')}`)).join(' ') }));
+      // Each point at its bin's centre; a lone bin is a dash across the bin, so it still shows.
+      const pt = ([px, py]) => `${(px + bw / 2).toFixed(1)},${py.toFixed(1)}`;
+      strip.append(svg('path', { class: 'hist-line', d: segments.map((seg) => (seg.length === 1
+        ? `M${seg[0][0].toFixed(1)},${seg[0][1].toFixed(1)}h${Math.max(bw, 3).toFixed(1)}` : `M${seg.map(pt).join('L')}`)).join(' ') }));
       for (const m of d.moves) {
         const line = svg('line', { class: 'hist-move', x1: x(m.t), x2: x(m.t), y1: 0, y2: H });
         const title = svg('title');
@@ -1011,7 +1023,12 @@
 
   let lastRooms = null;
   async function refreshRooms() {
-    try { lastRooms = await getJson('api/rooms'); renderRooms(lastRooms); } catch (error) {
+    try {
+      lastRooms = await getJson('api/rooms');
+      // The open room was deleted: close it rather than keep asking for it.
+      if (openRoom && lastRooms.ready && !lastRooms.rooms.some((r) => r.id === openRoom)) { openRoom = null; historyNode = null; }
+      renderRooms(lastRooms);
+    } catch (error) {
       console.warn('Home Watch: refreshing the rooms failed; the next pass will try again.', error);
     }
   }

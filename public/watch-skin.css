@@ -170,7 +170,8 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 
 /* A room's history (tap a room): it takes the whole row, so the strips have the card's full width. */
 .room.is-open { grid-column: 1 / -1; }
-.room-more { margin-top: 8px; padding: 0; font-size: 0.85rem; }
+.room-more { margin-top: 4px; padding: 0 2px; min-height: 40px; font-size: 0.85rem; color: var(--accent); }
+.room-more:hover { color: var(--accent); text-decoration: underline; }
 .room-history { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-subtle); display: grid; gap: 10px; min-width: 0; }
 .hist-row { display: grid; gap: 3px; min-width: 0; }
 .hist-label { font-size: 0.82rem; font-weight: 600; overflow-wrap: anywhere; }
@@ -181,7 +182,7 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 .hist-strip .hist-measured { fill: var(--surface); }
 .hist-strip .hist-elsewhere { fill: var(--muted); opacity: 0.4; }
 .hist-strip .hist-grid { stroke: var(--border-subtle); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.hist-strip .hist-line { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.hist-strip .hist-line { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
 .hist-strip .hist-spike { fill: var(--warn); }
 .hist-strip .hist-loss { fill: var(--bad); }
 .hist-strip .hist-move { stroke: var(--info, var(--accent)); stroke-width: 1.5; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
