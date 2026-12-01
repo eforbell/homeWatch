@@ -132,3 +132,18 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 .download[aria-disabled="true"] { color: var(--dim); pointer-events: none; border-style: dashed; }
 .strip .note-mark { stroke: var(--info); stroke-width: 1.5; stroke-dasharray: 3 3; }
 .hidden { display: none !important; }
+
+/* Rooms and devices (parents) */
+.sub-title { font-size: 0.95rem; font-weight: 600; margin: 18px 0 6px; }
+.layout-list { display: grid; gap: 8px; }
+.layout-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
+.layout-row .field { flex: 1 1 160px; min-width: 0; }
+.layout-row .field input, .layout-row .field select { width: 100%; box-sizing: border-box; }
+.layout-row .meta { flex: 1 1 100%; font-size: 0.8rem; color: var(--muted); }
+.btn-text.add { color: var(--accent); margin-top: 6px; min-height: 40px; }
+.device-code { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface2, var(--surface)); }
+.device-code .code { font-family: var(--font-mono); font-size: 1.6rem; font-weight: 600; letter-spacing: 0.08em; }
+.device-code pre { font-family: var(--font-mono); font-size: 0.78rem; white-space: pre-wrap; word-break: break-all; margin: 8px 0 0;
+  padding: 8px; background: var(--bg); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+.status-active { color: var(--ok); }
+.status-removed, .status-needs_enrollment { color: var(--dim); }

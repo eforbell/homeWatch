@@ -106,6 +106,44 @@
       </details>
     </section>
 
+    <section class="card hidden" id="layout-card" aria-labelledby="layout-title">
+      <details>
+        <summary><h2 class="section-title" id="layout-title">Rooms and devices</h2></summary>
+        <p class="fine">Rooms and access points tell Home Watch where each probe is. A probe is a small program on a computer that measures its connection to the house.</p>
+
+        <h3 class="sub-title">Rooms</h3>
+        <div class="layout-list" id="rooms-edit"></div>
+        <button type="button" class="btn-text add" id="add-room">+ Add a room</button>
+
+        <h3 class="sub-title">Access points</h3>
+        <p class="fine">Optional. Channels look like <code>149/5</code> (channel 149, 5 GHz); radio ids like <code>02:00:5e:10:00:01</code>. Macs can only report the channel.</p>
+        <div class="layout-list" id="aps-edit"></div>
+        <button type="button" class="btn-text add" id="add-ap">+ Add an access point</button>
+
+        <div class="actions"><button type="button" class="btn-primary" id="layout-save">Save rooms and access points</button></div>
+        <p class="fine form-msg" id="layout-msg" aria-live="polite"></p>
+
+        <h3 class="sub-title">Devices</h3>
+        <div class="layout-list" id="devices-list"></div>
+        <form class="note-form" id="device-form">
+          <label class="field grow"><span>Name</span><input type="text" id="device-name" maxlength="40" required placeholder="Mac mini, main floor"></label>
+          <label class="field"><span>Kind</span>
+            <select id="device-kind"><option value="room">Room probe</option><option value="monitor">Second monitor (another Home Watch)</option></select>
+          </label>
+          <label class="field"><span>Computer</span>
+            <select id="device-platform"><option value="macos">Mac</option><option value="linux">Linux</option><option value="windows">Windows</option><option value="home-watch">Home Watch server</option></select>
+          </label>
+          <label class="field"><span>Room</span><select id="device-room"></select></label>
+          <button type="submit" class="btn-primary">Get a code</button>
+        </form>
+        <div class="device-code hidden" id="device-code" aria-live="polite"></div>
+        <p class="fine form-msg" id="device-msg" aria-live="polite"></p>
+
+        <h3 class="sub-title">Home network</h3>
+        <p class="fine" id="fingerprint"></p>
+      </details>
+    </section>
+
     <p class="fine footer">Pings every second to the router, the ISP's first router and three public DNS providers, plus DNS and website checks. Times are household time.</p>
   </main>
 
