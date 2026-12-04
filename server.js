@@ -523,6 +523,13 @@ function lanTargetConfig(saved, env = process.env) {
   };
 }
 
+function startupLanTargets(settings, env = process.env) {
+  const pins = settings.lanPins();
+  const targetEnv = lanTargetConfig(pins, env);
+  const targets = probeTargets(targetEnv);
+  return { pins, targetEnv, targets, gatewayAddress: targets.find((t) => t.label === 'lan-gateway')?.address ?? null };
+}
+
 function describeLanTargets(saved, active, addresses, env = process.env) {
   const describe = (key, fromEnv) => ({
     pin: saved[key] ?? null,
@@ -545,34 +552,31 @@ async function main() {
   const store = createStore({ dir, timezone, node });
   const settings = createSettings({ file: path.join(store.paths.liveDir, 'settings.json'), defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
   // Apply both pins at startup so the ICMP sender, classifier, DNS and room probes share the same gateway.
-  const activeLanPins = settings.lanPins();
-  const targetEnv = lanTargetConfig(activeLanPins);
-  const targets = probeTargets(targetEnv);
+  let activeLan = startupLanTargets(settings);
   // What the last run knew: its first hop (probed from the start again) and egress address.
   const lastEvent = (type) => store.readEvents().filter((e) => e.type === type).pop() || null;
   const lastHop = lastEvent('first_hop');
   const lastEgress = lastEvent('egress');
-  const withHop = (address) => (address ? [...targets, { label: 'isp-first-hop', address }] : targets);
+  const withHop = (address) => (address ? [...activeLan.targets, { label: 'isp-first-hop', address }] : activeLan.targets);
   const probe = createPingProbe({ targets: withHop(lastHop?.address), python: process.env.PYTHON || 'python3' });
-  const internet = targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
-  const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
+  const internet = activeLan.targets.filter((t) => t.label !== 'lan-gateway').map((t) => t.label);
+  const gatewayLabel = () => activeLan.gatewayAddress ? 'lan-gateway' : undefined;
   // Tuned thresholds (live/settings.json) apply over the defaults; the classifier reads config.settings on every
   // pass, so a change applies from the next one.
   const notes = createNotes({ file: path.join(store.paths.liveDir, 'notes.json') });
   // Rooms, access points and devices (backed up), and the devices' credentials (never backed up).
   const topology = createTopology({ file: path.join(store.paths.liveDir, 'topology.json'), credentialsFile: path.join(store.paths.liveDir, 'devices.json') });
-  const config = { node, targets: { gateway, firstHop: 'isp-first-hop', internet }, settings: settings.classify() };
-  const gatewayAddress = targets.find((t) => t.label === 'lan-gateway')?.address ?? null;
+  const config = { node, targets: { gateway: gatewayLabel(), firstHop: 'isp-first-hop', internet }, settings: settings.classify() };
   // Discovery passes in flight (and later the upkeep passes): shutdown waits for them before closing the store.
   const running = new Set();
   const track = (promise) => { running.add(promise); promise.finally(() => running.delete(promise)); return promise; };
   // The first hop joins the probe's targets when found, changes with it, and leaves when dropped.
   const record = (rec) => collector.record(rec);
-  const firstHop = createFirstHop({
-    gateway: gatewayAddress,
+  const makeFirstHop = (initial) => createFirstHop({
+    gateway: activeLan.gatewayAddress,
     // A pin (or "automatic") chosen on the page wins over FIRST_HOP_PIN from the environment.
     pin: settings.pinChosen() ? settings.firstHopPin() : (process.env.FIRST_HOP_PIN || null),
-    initial: lastHop,
+    initial,
     incidentOpen: () => collector.internetIncidentOpen(),
     record,
     onChange: (address) => {
@@ -580,6 +584,7 @@ async function main() {
       console.log(`[home-watch] ISP first hop: ${address ? 'found' : 'none'}`);
     },
   });
+  let firstHop = makeFirstHop(lastHop);
   const tracker = createStatusTracker({ settings: config.settings, internet, gateway: 'lan-gateway', options: settings.status() });
   let api = null;
   const collector = createCollector({ store, probe, config, checkpoint: () => ({ firstHop: firstHop.current() }),
@@ -588,7 +593,7 @@ async function main() {
     // erase its end): look again for the first hop. Only Internet incidents: they are what the hop explains.
     if (e.event === 'finalized' && e.incident?.type === 'internet') track(firstHop.discover('incident_closed').catch(() => {}));
   } });
-  const dnsProbe = createDnsProbe({ routerAddress: gatewayAddress, record });
+  let dnsProbe = createDnsProbe({ routerAddress: activeLan.gatewayAddress, record });
   const webProbe = createWebProbe({ record, initialEgress: lastEgress?.ip ?? null });
   const retention = (name, fallback) => {
     const value = Number(process.env[name] || fallback);
@@ -635,7 +640,7 @@ async function main() {
       return result;
     },
     settings: () => ({ ...settings.describe(), firstHop: { ...firstHop.current(), seen: firstHop.seenOnRoute() } }),
-    lanTargets: () => describeLanTargets(settings.lanPins(), activeLanPins, { gateway: gatewayAddress, homeServer: lanAddress() }),
+    lanTargets: () => describeLanTargets(settings.lanPins(), activeLan.pins, { gateway: activeLan.gatewayAddress, homeServer: lanAddress() }),
     updateSettings: async (body, { by }) => {
       const result = await store.queue(async () => settings.update({ values: body.values || {}, firstHopPin: body.firstHopPin, lanPins: body.lanPins },
         { by, pinAllowed: (address) => firstHop.seenOnRoute().includes(address) }));
@@ -677,7 +682,7 @@ async function main() {
   const lanAddress = () => {
     if (Date.now() - lan.at < 60_000) return lan.address;
     let address;
-    try { address = homeServerLan(gatewayAddress, targetEnv); } catch (error) {
+    try { address = homeServerLan(activeLan.gatewayAddress, activeLan.targetEnv); } catch (error) {
       console.warn(`[home-watch] finding the home server's LAN address failed: ${error.message}`);
       lan.at = Date.now();
       return lan.address ?? null;
@@ -729,7 +734,7 @@ async function main() {
     if (historyCache.size < 50) historyCache.set(key, { at, view });
     return view;
   };
-  homeServerLan(gatewayAddress, targetEnv); // a bad HOME_SERVER_LAN refuses to start
+  homeServerLan(activeLan.gatewayAddress, activeLan.targetEnv); // a bad HOME_SERVER_LAN refuses to start
   lanAddress();
   const probes = {
     rooms,
@@ -756,7 +761,7 @@ async function main() {
   const target = listenTarget();
   const releaseLock = await listen(server, target, () => {
     const where = target.socket ? `unix:${target.socket}` : `http://${target.host}:${target.port}`;
-    console.log(`[home-watch] listening on ${where} (${suite.mode} identity); probing ${targets.map((t) => t.label).join(', ')}`);
+    console.log(`[home-watch] listening on ${where} (${suite.mode} identity)`);
   });
   // A restore (history/ replaced by Home Base) is handled first: its snapshot becomes live/, and everything after
   // it is rebuilt from raw/. Then the collector's own recovery (journal, restart gap, rebuild of the window) runs,
@@ -765,15 +770,28 @@ async function main() {
   if (detected.state === 'restored') {
     console.log(`[home-watch] history/ was restored (${detected.snapshot.id}${detected.resumed ? ', resuming' : ''}); rebuilding from raw/`);
     state.restoring = true;
-    const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS).finally(() => { state.restoring = false; });
+    const rebuilt = await publisher.restore(detected.snapshot, DEFAULT_SETTINGS, {
+      onAdopt: () => {
+        // Snapshot pins take effect on this boot, before replay and before any sender starts.
+        settings.reload();
+        activeLan = startupLanTargets(settings);
+        config.targets.gateway = gatewayLabel();
+        homeServerLan(activeLan.gatewayAddress, activeLan.targetEnv);
+        lan = { address: undefined, at: 0 };
+        lanAddress();
+        firstHop = makeFirstHop(lastEvent('first_hop'));
+        probe.setTargets(withHop(firstHop.current().address));
+        dnsProbe = createDnsProbe({ routerAddress: activeLan.gatewayAddress, record });
+        applySettings();
+      },
+    }).finally(() => { state.restoring = false; });
     console.log(`[home-watch] restore done: ${rebuilt.incidents} incident(s) and ${rebuilt.minutes} minute(s) rebuilt since the snapshot`);
     // live/ now holds the backup's notes and settings: read them again, so nothing older overwrites them.
     notes.reload();
-    settings.reload();
     topology.reload(); // and reconciled with the credentials, which the restore didn't touch
     ingest.reload();
-    applySettings({ pin: true });
   }
+  console.log(`[home-watch] probing ${activeLan.targets.map((t) => t.label).join(', ')}`);
   await collector.start();
   probe.start();
   await applyProbes(); // whatever was committed but not applied before the last stop
@@ -827,4 +845,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { acquireLock, createServer, describeLanTargets, homeServerLan, lanTargetConfig, listen, listenTarget, parseDefaultGateway, probeTargets, storeConfig };
+module.exports = { acquireLock, createServer, describeLanTargets, homeServerLan, lanTargetConfig, listen, listenTarget, parseDefaultGateway, probeTargets, startupLanTargets, storeConfig };
