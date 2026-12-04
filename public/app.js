@@ -386,10 +386,35 @@
       select.append(option);
     }
     pin.append(el('span', {}, 'ISP first hop'), select, el('small', {}, body.firstHop?.address ? `In use: ${body.firstHop.address}` : 'None found yet'));
+    const lanFields = [];
+    const lanInputs = {};
+    if (body.lanTargets) {
+      const pending = Object.values(body.lanTargets).some((target) => target.restartRequired);
+      const section = el('div', { class: 'settings-section' });
+      section.append(el('h3', {}, 'LAN probe targets'), el('p', { class: 'fine' },
+        pending
+          ? 'LAN changes saved. Restart Home Watch in Home Base to apply them.'
+          : 'These addresses affect what Home Watch measures, not your network settings. Leave blank to use deployment settings or automatic detection.'));
+      lanFields.push(section);
+      for (const [key, caption, missing] of [
+        ['gateway', 'LAN gateway', 'Not detected. Stalls cannot be localized using the router.'],
+        ['homeServer', 'Home server on the LAN', 'Not detected. Room probes cannot measure their path to this server.'],
+      ]) {
+        const target = body.lanTargets[key];
+        const source = { auto: 'automatic', deployment: 'deployment setting', pin: 'pinned' }[target.source];
+        const label = el('label', { class: 'field' });
+        const input = el('input', { type: 'text', name: `lan-${key}`, inputmode: 'decimal', maxlength: '15',
+          spellcheck: 'false', autocomplete: 'off', placeholder: 'No override', value: target.pin || '' });
+        lanInputs[key] = input;
+        label.append(el('span', {}, caption), input,
+          el('small', {}, target.address ? `In use: ${target.address} (${source})` : missing));
+        lanFields.push(label);
+      }
+    }
     const actions = el('div', { class: 'actions' });
     const save = el('button', { type: 'submit', class: 'btn-primary' }, 'Save settings');
     actions.append(save);
-    form.replaceChildren(...fields, pin, actions);
+    form.replaceChildren(...fields, pin, ...lanFields, actions);
     form.onsubmit = async (event) => {
       event.preventDefault();
       const values = {};
@@ -400,6 +425,12 @@
       const pinChoice = form.elements.firstHopPin.value || null;
       const change = { values };
       if (pinChoice !== (body.firstHopPin || null)) change.firstHopPin = pinChoice;
+      const lanPins = {};
+      for (const [key, input] of Object.entries(lanInputs)) {
+        const value = input.value.trim() || null;
+        if (value !== body.lanTargets[key].pin) lanPins[key] = value;
+      }
+      if (Object.keys(lanPins).length) change.lanPins = lanPins;
       try {
         const result = await sendJson('PUT', 'api/settings', change);
         const n = Object.keys(result.changed || {}).length;

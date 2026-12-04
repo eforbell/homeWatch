@@ -174,7 +174,7 @@ function localWriteAllowed(req, env = process.env) {
 
 // api (lib/api.js): status() and history({ from, to }) for the page. suite (lib/suite-identity.js): who may ask;
 // every request passes its gate first (local mode lets everything through). writes: notes, settings and the home's
-// layout ({ notes(query), addNote(body, who), removeNote(id, who), settings(), updateSettings(body, who),
+// layout ({ notes(query), addNote(body, who), removeNote(id, who), settings(), lanTargets(), updateSettings(body, who),
 // topology({ full }), updateTopology(body, who), setFingerprint(body, who), deviceCode(body, who),
 // removeDevice(id, who) }).
 // probes: the two machine routes (docs/plan-phase-2.md, "Over the tailnet, and the gate"), handled before the
@@ -215,7 +215,11 @@ function createServer({ probe, state = {}, api = null, suite = null, writes = nu
       const num = (name) => (searchParams.has(name) ? Number(searchParams.get(name)) : undefined);
       return sendJson(res, 200, { notes: writes.notes({ from: num('from'), to: num('to') }) });
     }
-    if (writes && reading && pathname === '/api/settings') return sendJson(res, 200, writes.settings());
+    if (writes && reading && pathname === '/api/settings') {
+      const canManage = who.local ? localWriteAllowed(req) : who.role === 'parent';
+      const settings = writes.settings();
+      return sendJson(res, 200, canManage && writes.lanTargets ? { ...settings, lanTargets: writes.lanTargets() } : settings);
+    }
     // Everyone sees rooms and device names; a parent also sees radio ids, channels and the home's fingerprint.
     if (writes && writes.topology && reading && pathname === '/api/topology') {
       return sendJson(res, 200, writes.topology({ full: who.local ? localWriteAllowed(req) : who.role === 'parent' }));
@@ -400,6 +404,7 @@ async function handleWrite(req, res, pathname, who, writes) {
       return sendJson(res, result.error ? 404 : 200, result);
     }
     if (pathname === '/api/settings' && req.method === 'PUT') {
+      if (!who.local && who.role !== 'parent') return sendJson(res, 403, { error: 'Only a parent can change settings.' });
       const result = await writes.updateSettings(await readJson(req), { by });
       return sendJson(res, result.error ? 400 : 200, result);
     }
@@ -511,13 +516,38 @@ function homeServerLan(gateway, env = process.env, interfaces = os.networkInterf
   return null;
 }
 
+function lanTargetConfig(saved, env = process.env) {
+  return { ...env,
+    LAN_GATEWAY: saved.gateway ?? env.LAN_GATEWAY,
+    HOME_SERVER_LAN: saved.homeServer ?? env.HOME_SERVER_LAN,
+  };
+}
+
+function describeLanTargets(saved, active, addresses, env = process.env) {
+  const describe = (key, fromEnv) => ({
+    pin: saved[key] ?? null,
+    address: addresses[key],
+    source: active[key] ? 'pin' : fromEnv ? 'deployment' : 'auto',
+    restartRequired: saved[key] !== active[key],
+  });
+  const gateway = String(env.LAN_GATEWAY || '').trim();
+  return {
+    gateway: describe('gateway', gateway && gateway !== 'auto'),
+    homeServer: describe('homeServer', String(env.HOME_SERVER_LAN || '').trim()),
+  };
+}
+
 async function main() {
   loadEnvFile();
   // Checked first: a bad identity configuration refuses to start rather than starting open.
   const suite = createSuiteIdentity();
-  const targets = probeTargets();
   const { dir, timezone, node } = storeConfig();
   const store = createStore({ dir, timezone, node });
+  const settings = createSettings({ file: path.join(store.paths.liveDir, 'settings.json'), defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  // Apply both pins at startup so the ICMP sender, classifier, DNS and room probes share the same gateway.
+  const activeLanPins = settings.lanPins();
+  const targetEnv = lanTargetConfig(activeLanPins);
+  const targets = probeTargets(targetEnv);
   // What the last run knew: its first hop (probed from the start again) and egress address.
   const lastEvent = (type) => store.readEvents().filter((e) => e.type === type).pop() || null;
   const lastHop = lastEvent('first_hop');
@@ -528,7 +558,6 @@ async function main() {
   const gateway = targets.some((t) => t.label === 'lan-gateway') ? 'lan-gateway' : undefined;
   // Tuned thresholds (live/settings.json) apply over the defaults; the classifier reads config.settings on every
   // pass, so a change applies from the next one.
-  const settings = createSettings({ file: path.join(store.paths.liveDir, 'settings.json'), defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
   const notes = createNotes({ file: path.join(store.paths.liveDir, 'notes.json') });
   // Rooms, access points and devices (backed up), and the devices' credentials (never backed up).
   const topology = createTopology({ file: path.join(store.paths.liveDir, 'topology.json'), credentialsFile: path.join(store.paths.liveDir, 'devices.json') });
@@ -606,8 +635,9 @@ async function main() {
       return result;
     },
     settings: () => ({ ...settings.describe(), firstHop: { ...firstHop.current(), seen: firstHop.seenOnRoute() } }),
+    lanTargets: () => describeLanTargets(settings.lanPins(), activeLanPins, { gateway: gatewayAddress, homeServer: lanAddress() }),
     updateSettings: async (body, { by }) => {
-      const result = await store.queue(async () => settings.update({ values: body.values || {}, firstHopPin: body.firstHopPin },
+      const result = await store.queue(async () => settings.update({ values: body.values || {}, firstHopPin: body.firstHopPin, lanPins: body.lanPins },
         { by, pinAllowed: (address) => firstHop.seenOnRoute().includes(address) }));
       if (result.error || !Object.keys(result.changed).length) return result;
       applySettings({ pin: 'firstHopPin' in result.changed });
@@ -647,7 +677,7 @@ async function main() {
   const lanAddress = () => {
     if (Date.now() - lan.at < 60_000) return lan.address;
     let address;
-    try { address = homeServerLan(gatewayAddress); } catch (error) {
+    try { address = homeServerLan(gatewayAddress, targetEnv); } catch (error) {
       console.warn(`[home-watch] finding the home server's LAN address failed: ${error.message}`);
       lan.at = Date.now();
       return lan.address ?? null;
@@ -699,7 +729,7 @@ async function main() {
     if (historyCache.size < 50) historyCache.set(key, { at, view });
     return view;
   };
-  homeServerLan(gatewayAddress); // a bad HOME_SERVER_LAN refuses to start
+  homeServerLan(gatewayAddress, targetEnv); // a bad HOME_SERVER_LAN refuses to start
   lanAddress();
   const probes = {
     rooms,
@@ -797,4 +827,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { acquireLock, createServer, homeServerLan, listen, listenTarget, parseDefaultGateway, probeTargets, storeConfig };
+module.exports = { acquireLock, createServer, describeLanTargets, homeServerLan, lanTargetConfig, listen, listenTarget, parseDefaultGateway, probeTargets, storeConfig };
