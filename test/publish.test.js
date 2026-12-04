@@ -11,7 +11,10 @@ const path = require('path');
 const { DEFAULT_SETTINGS } = require('../lib/classify');
 const { createCollector } = require('../lib/collector');
 const { createPublisher } = require('../lib/publish');
+const { createSettings } = require('../lib/settings');
+const { DEFAULTS: STATUS_DEFAULTS } = require('../lib/status');
 const { createStore } = require('../lib/store');
+const { describeLanTargets, homeServerLan, startupLanTargets } = require('../server');
 
 // Every temporary directory a test makes is removed when the file's tests finish.
 const made = [];
@@ -141,6 +144,39 @@ test('a Home Base restore is detected even when the snapshot has the same id as 
   assert.equal(detected.state, 'restored');
   assert.equal(detected.snapshot.id, publisher.snapshots()[0].id);
   await collector.stop();
+});
+
+test('backup LAN pins can become the active targets on the same boot as a restore', async () => {
+  const dir = tmp();
+  const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
+  const file = path.join(store.paths.liveDir, 'settings.json');
+  const settings = createSettings({ file, defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  const env = { LAN_GATEWAY: '10.0.0.1', HOME_SERVER_LAN: '10.0.0.2' };
+  const saved = { gateway: '192.168.50.1', homeServer: '192.168.50.20' };
+  settings.update({ lanPins: saved });
+  const publisher = createPublisher({ store, config: CONFIG, now: () => T0 });
+  await publisher.publish();
+  const archive = homeBaseBackup(dir);
+  settings.update({ lanPins: { gateway: '192.168.51.1', homeServer: '192.168.51.20' } });
+  assert.equal(startupLanTargets(settings, env).gatewayAddress, '192.168.51.1');
+  homeBaseRestore(dir, archive);
+  const detected = publisher.detect();
+  assert.equal(detected.state, 'restored');
+  let active;
+  await publisher.restore(detected.snapshot, DEFAULT_SETTINGS, {
+    onAdopt: () => {
+      assert.equal(publisher.lastRestore().state, 'rebuilding');
+      settings.reload();
+      active = startupLanTargets(settings, env);
+    },
+  });
+  assert.equal(active.targets.find((t) => t.label === 'lan-gateway').address, saved.gateway);
+  const homeServer = homeServerLan(active.gatewayAddress, active.targetEnv, {});
+  assert.equal(homeServer, saved.homeServer);
+  const diagnostics = describeLanTargets(settings.lanPins(), active.pins, { gateway: active.gatewayAddress, homeServer }, env);
+  assert.equal(diagnostics.gateway.restartRequired, false);
+  assert.equal(diagnostics.homeServer.restartRequired, false);
+  await store.close();
 });
 
 test('restoring an older backup: the snapshot becomes live/, everything after it is rebuilt from raw/, once', async () => {

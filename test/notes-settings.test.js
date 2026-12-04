@@ -12,7 +12,7 @@ const { createNotes } = require('../lib/notes');
 const { TUNABLE, createSettings } = require('../lib/settings');
 const { DEFAULTS: STATUS_DEFAULTS } = require('../lib/status');
 const { createSuiteIdentity } = require('../lib/suite-identity');
-const { createServer } = require('../server');
+const { createServer, describeLanTargets, homeServerLan, lanTargetConfig, probeTargets } = require('../server');
 
 const made = [];
 test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
@@ -67,6 +67,7 @@ function writesFor(dir) {
     addNote: async (body, { by }) => notes.add(body, { by }),
     removeNote: async (id) => notes.remove(id),
     settings: () => settings.describe(),
+    lanTargets: () => describeLanTargets(settings.lanPins(), {}, { gateway: null, homeServer: null }, {}),
     updateSettings: async (body, { by }) => settings.update(body, { by }),
   };
 }
@@ -99,6 +100,7 @@ test('local mode is read-only unless ADMIN_TOKEN is set and sent', async () => {
     await withServer({ writes: writesFor(tmp()) }, async (call) => {
       assert.deepEqual((await call('GET', '/api/me')).json(), { mode: 'local', canWrite: false, canAddDevice: false, name: null, role: null });
       assert.equal((await call('POST', '/api/notes', JSON_HEADERS, { text: 'x' })).status, 403);
+      assert.equal((await call('GET', '/api/settings')).json().lanTargets, undefined);
     });
     process.env.ADMIN_TOKEN = 'a-long-local-token';
     await withServer({ writes: writesFor(tmp()) }, async (call) => {
@@ -107,6 +109,7 @@ test('local mode is read-only unless ADMIN_TOKEN is set and sent', async () => {
       assert.equal(ok.status, 201);
       assert.equal(ok.json().note.by, 'admin');
       assert.equal((await call('GET', '/api/notes')).json().notes.length, 1);
+      assert.equal((await call('GET', '/api/settings', { 'x-admin-token': 'a-long-local-token' })).json().lanTargets.gateway.address, null);
     });
   } finally {
     if (prior === undefined) delete process.env.ADMIN_TOKEN; else process.env.ADMIN_TOKEN = prior;
@@ -133,9 +136,45 @@ test("tailnet mode: a parent adds notes and changes settings; a kid reads them a
     assert.equal((await call('PUT', '/api/settings', parent, { values: { downSilenceS: 1 } })).status, 400);
     assert.equal((await call('PUT', '/api/settings', kid, { values: { downSilenceS: 45 } })).status, 403);
     assert.equal((await call('GET', '/api/settings', kid)).json().tunables.find((t) => t.key === 'downSilenceS').value, 60);
+    const pins = { gateway: '192.168.50.1', homeServer: '192.168.50.20' };
+    assert.equal((await call('PUT', '/api/settings', parent, { lanPins: pins })).status, 200);
+    assert.deepEqual((await call('GET', '/api/settings', parent)).json().lanTargets.homeServer,
+      { pin: pins.homeServer, address: null, source: 'auto', restartRequired: true });
+    assert.equal((await call('GET', '/api/settings', kid)).json().lanTargets, undefined);
+    assert.equal((await call('PUT', '/api/settings', kid, { lanPins: { gateway: null } })).status, 403);
+    assert.equal((await call('GET', '/api/settings', parent)).json().lanTargets.gateway.pin, pins.gateway);
     assert.equal((await call('DELETE', `/api/notes/${added.json().note.id}`, parent)).status, 200);
     assert.equal((await call('POST', '/api/notes', { ...parent, 'content-type': 'text/plain' }, { text: 'x' })).status, 403, 'JSON only (the guard)');
   });
+});
+
+test('LAN pins are atomic, persist across start and clear back to deployment settings', () => {
+  const file = path.join(tmp(), 'settings.json');
+  const open = () => createSettings({ file, defaults: DEFAULT_SETTINGS, statusDefaults: STATUS_DEFAULTS });
+  const settings = open();
+  for (const bad of ['host.example', '::1', '192.168.50.256', '127.0.0.1', '0.0.0.0', '224.0.0.1', 123]) {
+    assert.match(settings.update({ lanPins: { gateway: '192.168.50.1', homeServer: bad } }).error, /IPv4/);
+    assert.deepEqual(settings.lanPins(), {});
+    assert.equal(fs.existsSync(file), false);
+  }
+  assert.match(settings.update({ lanPins: [] }).error, /object/);
+  assert.match(settings.update({ lanPins: { typo: null } }).error, /Unknown/);
+  const pins = { gateway: '192.168.50.1', homeServer: '192.168.50.20' };
+  assert.deepEqual(settings.update({ lanPins: pins }).changed,
+    { 'lan.gateway': [null, pins.gateway], 'lan.homeServer': [null, pins.homeServer] });
+  const deployed = { LAN_GATEWAY: '10.0.0.1', HOME_SERVER_LAN: '10.0.0.32', INTERNET_TARGETS: '1.1.1.1' };
+  const afterRestart = open();
+  const bootPins = afterRestart.lanPins();
+  const config = lanTargetConfig(bootPins, deployed);
+  assert.equal(probeTargets(config)[0].address, pins.gateway);
+  assert.equal(homeServerLan(pins.gateway, config, {}), pins.homeServer);
+  assert.deepEqual(describeLanTargets(bootPins, bootPins, pins, deployed).gateway,
+    { pin: pins.gateway, address: pins.gateway, source: 'pin', restartRequired: false });
+  afterRestart.update({ lanPins: { gateway: '' } });
+  const staged = describeLanTargets(afterRestart.lanPins(), bootPins, pins, deployed);
+  assert.deepEqual(staged.gateway, { pin: null, address: pins.gateway, source: 'pin', restartRequired: true });
+  assert.equal(staged.homeServer.restartRequired, false);
+  assert.equal(probeTargets(lanTargetConfig(open().lanPins(), deployed))[0].address, '10.0.0.1');
 });
 
 test('re-saving with the saved pin never re-checks it; "automatic" is remembered as a choice', () => {
