@@ -876,7 +876,13 @@
       case 'spiky_internet': return `${wifi}${who}${why ? `: ${why}` : ''}. Separately, ${stalled}.`;
       case 'quiet': return `No probe here has reported in the last ${secs(body.quietS)} (off, asleep or away)${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
       // Why it measured so little isn't known (asleep, just woken, or off the network part of the time): not guessed.
-      case 'few': return `In the last ${secs(body.windowS)}, ${few.map((d) => `${d.name} measured for only ${plural(d.house.minutes, 'minute')}`).join(' and ')}: `
+      case 'few': if (!few.length) {
+        // Reporting, but nothing measured to the house: Home Watch hasn't told it what to measure, or it just started.
+        return `${body.homeServerKnown === false
+          ? 'The probe here is working, but Home Watch can\'t find its own address on the home network, so there is nothing to measure against. A parent can set it in Settings'
+          : 'The probe here is reporting, but hasn\'t measured its connection to the house in this time'}${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
+      }
+      return `In the last ${secs(body.windowS)}, ${few.map((d) => `${d.name} measured for only ${plural(d.house.minutes, 'minute')}`).join(' and ')}: `
         + `not enough to judge${body.internet?.impairedS > 0 ? `. Meanwhile ${stalled}` : ''}.`;
       default: {
         // Its probe is measuring from another room right now (a laptop carried downstairs).
