@@ -21,4 +21,4 @@ gateway was found when Home Watch started (the network wasn't up yet), it keeps 
 These pins only affect monitoring. Clear them to fall back to `LAN_GATEWAY` and
 `HOME_SERVER_LAN` from deployment configuration, or automatic detection if unset.
 
-Status: planning. See [docs/plan-phase-1.md](docs/plan-phase-1.md).
+[Taking intermittent stalls to the ISP](docs/wan-triage.md) · [Original design](docs/plan-phase-1.md)

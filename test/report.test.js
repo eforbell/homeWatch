@@ -57,6 +57,11 @@ async function world() {
       probe.emit('record', stalled ? { type: 'final', session: 's', target: label, seq: t, sendWall, outcome: 'lost' }
         : { type: 'final', session: 's', target: label, seq: t, sendWall, outcome: 'on_time', rttMs: 20, replyWall: sendWall + 0.02 });
     });
+    if (t === T0 + 310) {
+      collector.record({ type: 'attempt', probe: 'dns', wall: t, resolver: 'router', ok: true, ms: 3 });
+      collector.record({ type: 'attempt', probe: 'dns', wall: t, resolver: CUSTOM, ok: false, step: 'dns' });
+      collector.record({ type: 'attempt', probe: 'web', wall: t, endpoint: CUSTOM, ok: false, step: 'connect', code: FIRST_HOP });
+    }
     if ((t - T0) % 2 === 0) collector.evaluate();
     if ((t - T0) % 10 === 0) collector.writeMinutes();
   }
@@ -161,6 +166,15 @@ test('the reports themselves: incidents, the tier, events, notes verbatim, sampl
     assert.match(internet[0][head.indexOf('start_local')], /^2027-01-15 03:0[45]:\d\d -05:00$/);
     assert.ok(head.includes('Internet target 1 lost') && head.includes('LAN gateway sent'));
 
+    const value = (name) => internet[0][head.indexOf(name)];
+    assert.equal(internet[0].length, head.length);
+    assert.equal(value('router_responsive_s'), value('impaired_s'));
+    assert.equal(value('first_hop_known_s'), value('impaired_s'));
+    assert.equal(value('router_dns_max_success_ms'), '3');
+    assert.equal(value('public_dns_failed'), '1');
+    assert.equal(value('https_attempts'), '1');
+    assert.equal(value('https_max_success_ms'), '');
+    assert.equal(value('https_failure_steps'), 'connect');
     const summary = await call(q('summary'));
     assert.equal(summary.headers['x-home-watch-tier'], 'minutes');
     assert.match(summary.headers['content-disposition'], /home-watch-minutes-/);
@@ -310,7 +324,8 @@ test('the PDF: built in a worker, same opt-ins and limits; its content carries n
     assert.equal(text.includes(EGRESS), ip, 'the egress IP only when asked');
     assert.ok(!text.includes('Parent'));
     assert.equal(data.incidents.length, 1);
-    assert.match(data.headline, /^LAN gateway: 0 lost of \d+\. Internet: 1 incident, 2\d s impaired, longest 2\d s\. 1 beyond the router\.$/, 'an undetermined first hop (no 10-minute baseline yet) is not quoted');
+    assert.match(data.headline, /^LAN gateway: 0 lost of \d+\. Internet: 1 incident, 2\d s impaired, longest 2\d s\. Router answered locally in 1\.$/, 'an undetermined first hop (no 10-minute baseline yet) is not quoted');
+    assert.equal(data.incidents[0].checks, 'Router DNS 0/1, public DNS 1/1, HTTPS 1/1 (connect)');
     assert.deepEqual(data.probes.map((p) => p.name), ['LAN gateway', 'ISP first hop', '1.1.1.1', '8.8.8.8', 'Internet target 1']);
   }
   await serve({ reports }, async (call) => {
@@ -363,6 +378,7 @@ test('PDF requests with the opt-ins missing, 0, false, yes and 1: addresses neve
       const text = pdfText(res.body);
       assert.match(text, /Home internet report/, 'the text is readable');
       assert.match(text, /Internet target 1/);
+      assert.match(text.replace(/\s+/g, ' '), /HTTPS 1\/1 \(connect\)/);
       for (const address of [GATEWAY, FIRST_HOP, CUSTOM]) assert.ok(!text.includes(address), `PDF ${flag} leaks ${address}`);
       assert.equal(text.includes(EGRESS), flag === '1', `PDF ${flag}: the egress IP only with ip=1`);
       assert.equal(text.includes('bars on the modem'), flag === '1', `PDF ${flag}: notes only with notes=1`);
@@ -395,4 +411,14 @@ test('a PDF worker that crashes, exits without a report or hangs releases the sl
   } finally {
     console.warn = warn;
   }
+});
+
+test('older incidents have no application evidence; no sample is not a successful check', () => {
+  const old = { type: 'internet', start: T0, end: T0 + 10, verdict: 'beyond_router' };
+  const current = { ...old, stallChecks: { web: { attempts: 0, failed: 0, steps: [CUSTOM] } } };
+  const [head, before, after] = [...X.incidentRows([old, current], { time: X.timeFormatter('UTC'), label: X.labeler() })];
+  assert.equal(X.cell(before[head.indexOf('https_attempts')]), '');
+  assert.equal(after[head.indexOf('https_attempts')], 0);
+  assert.equal(after[head.indexOf('https_failure_steps')], '');
+  assert.ok(!X.row(after).includes(CUSTOM));
 });

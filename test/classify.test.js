@@ -399,3 +399,27 @@ test('a tuned late threshold judges replies by their RTT, whatever the ledger la
   const tuned = { ...CONFIG, settings: { lateMs: 3000 } };
   assert.equal(internetIncidents(run(records, 200, tuned)).length, 0);
 });
+
+test('stall checks count attempts started in impaired seconds, not merged gaps or recovery', () => {
+  const records = ledger({ to: 320, outcome: (t, k) => INTERNET.includes(t)
+    && (between(k, 100, 110) || between(k, 125, 135)) ? 'lost' : 'ok' });
+  const check = (k, probe, detail) => records.push({ type: 'attempt', wall: T0 + k, probe, ok: false, ...detail });
+  check(105, 'dns', { resolver: 'router', ok: true, ms: 1.2 });
+  check(105, 'dns', { resolver: 'private.example', step: 'dns', ms: 2000 });
+  check(105, 'dns', { resolver: 'other', ok: true, ms: 31 });
+  check(116, 'web', { step: 'tls' }); // healthy gap between two stalls
+  check(126, 'web', { step: 'connect', endpoint: 'private.example', code: 'private-error' });
+  check(126, 'web', { step: 'private-error' });
+  check(132, 'web', { ok: true, ms: 400 });
+  check(141, 'dns', { resolver: 'router' }); // closed later, but no longer impaired
+  const [inc, ...more] = internetIncidents(run(records, 320));
+  assert.equal(more.length, 0);
+  assert.deepEqual(inc.stallChecks, {
+    routerDns: { attempts: 1, failed: 0, maxOkMs: 1.2 },
+    publicDns: { attempts: 2, failed: 1, maxOkMs: 31 },
+    web: { attempts: 3, failed: 2, maxOkMs: 400, steps: ['connect'] },
+  });
+  const [none] = internetIncidents(run(records.filter((r) => r.type !== 'attempt'), 320));
+  assert.equal(none.stallChecks.web.attempts, 0);
+  assert.equal(none.stallChecks.web.maxOkMs, null);
+});

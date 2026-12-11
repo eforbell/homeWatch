@@ -123,7 +123,7 @@ test('the words: fixed sentences in the household timezone', () => {
   const since = T0 + 3600 * 7 + 42 * 60; // 10:42 am New York
   const now = since + 12 * 60;
   assert.match(statusText({ status: 'down', locality: 'beyond_router', since, at: now }, { timeZone: tz }).sentence,
-    /^The internet is down\. It seems to have started at 10:42 am, 12 minutes ago\. Our home network is fine/);
+    /^The internet is down\. It seems to have started at 10:42 am, 12 minutes ago\. The router answers locally/);
   assert.match(statusText({ status: 'unreliable', mode: 'stalling_now', since, replyS: 12, at: now }, { timeZone: tz }).sentence,
     /stalling right now: replies are taking 12 s/);
   assert.match(statusText({ status: 'working', recovery: { kind: 'down', at: now, sinceS: 720 }, at: now }, { timeZone: tz }).sentence,
@@ -191,4 +191,11 @@ test('tuned "Down" silence applies, and returning it to the default reaches the 
   assert.notEqual(at(walk(w, 60, 136, { tracker }), 136).status, 'down', '36 s silent, 45 s tuned');
   tracker.setOptions({});
   assert.equal(at(walk(w, 138, 138, { tracker }), 138).status, 'down', 'back to the 30 s default');
+});
+
+test('a silent gateway and two silent public targets do not establish a responsive router', () => {
+  const w = world({ to: 200, outcome: (t, k) => t !== INTERNET[2] && k >= 100 ? 'lost' : 'ok' });
+  const [s] = walk(w, 140, 140);
+  assert.equal(s.status, 'down');
+  assert.equal(s.locality, 'undetermined');
 });
