@@ -422,3 +422,21 @@ test('older incidents have no application evidence; no sample is not a successfu
   assert.equal(after[head.indexOf('https_failure_steps')], '');
   assert.ok(!X.row(after).includes(CUSTOM));
 });
+
+test('a revised home verdict hides a provisional first-hop finding retained by the journal', async () => {
+  const { store, end } = await world();
+  const entry = { ...store, readJournal: () => [
+    { id: 'updated', event: 'open', incident: { type: 'internet', start: T0, end: T0 + 10, verdict: 'beyond_router',
+      firstHop: { finding: 'also_delayed', evidence: { knownS: 10, lateS: 9 } } } },
+    { id: 'updated', event: 'finalized', incident: { verdict: 'home_network' } },
+  ] };
+  const { incidentsFromJournal } = require('../lib/api');
+  const [{ incident }] = incidentsFromJournal(entry.readJournal());
+  assert.equal(incident.firstHop.finding, 'also_delayed');
+  const [head, row] = [...X.incidentRows([incident], { time: X.timeFormatter('UTC'), label: X.labeler() })];
+  assert.equal(row[head.indexOf('first_hop_finding')], '');
+  assert.equal(X.cell(row[head.indexOf('first_hop_late_s')]), '');
+  const data = require('../lib/report-data').reportData({ store: entry, from: T0, to: end });
+  assert.equal(data.incidents[0].firstHop, 'Not compared');
+  assert.equal(data.incidents[0].evidence, '');
+});

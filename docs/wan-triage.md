@@ -39,7 +39,9 @@ slowest successful elapsed milliseconds for each type of check, and HTTPS failur
 stages. Only completed results **started** in impaired intervals count, never clean
 gaps or the recovery wait. Zero attempts means no sample, not success. A blank
 attempt count means unavailable (including old journal entries); no history is
-rewritten. Open incidents can change as replies arrive. In the PDF each ratio is
+rewritten. Open incidents can change as replies arrive. For an outage exceeding the
+six-hour classifier look-back, counts can cover only the retained portion of the
+incident. In the PDF each ratio is
 failed/attempted. No resolver names, URLs, response bodies or error messages are added.
 
 ## Next independent signals
