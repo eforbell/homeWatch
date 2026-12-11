@@ -12,7 +12,7 @@
 
   const LABELS = { 'lan-gateway': 'Router', 'isp-first-hop': 'ISP first hop', dns: 'DNS', web: 'Websites' };
   const VERDICTS = {
-    home_network: 'Home network', beyond_router: 'Beyond the router', locality_undetermined: 'Locality undetermined',
+    home_network: 'Home network', beyond_router: 'Router answered locally', locality_undetermined: 'Locality undetermined',
     one_provider: 'One provider', dns: 'DNS', router_dns: 'Router DNS', web: 'Websites', slow: 'Slow',
   };
   const FIRST_HOP = {
@@ -265,7 +265,7 @@
     const tone = inc.type === 'internet' ? (inc.verdict === 'home_network' ? 'warn' : 'bad') : 'warn';
     chips.append(el('span', { class: `chip-s ${tone}` }, VERDICTS[inc.verdict] || inc.verdict));
     // "Undetermined" because there was no first hop to compare says nothing: only real findings get a chip.
-    if (inc.firstHop?.finding && inc.firstHop.reason !== 'no_first_hop') chips.append(el('span', { class: 'chip-s info' }, FIRST_HOP[inc.firstHop.finding] || inc.firstHop.finding));
+    if (inc.verdict === 'beyond_router' && inc.firstHop?.finding && inc.firstHop.reason !== 'no_first_hop') chips.append(el('span', { class: 'chip-s info' }, FIRST_HOP[inc.firstHop.finding] || inc.firstHop.finding));
     if (inc.lateBursts?.length) chips.append(el('span', { class: 'chip-s' }, `held replies up to ${ms(Math.max(...inc.lateBursts.map((b) => b.maxRttMs)))}`));
     if (inc.target) chips.append(el('span', { class: 'chip-s' }, inc.target));
     if (inc.status === 'closed_at_restart' || inc.closedAtRestart) chips.append(el('span', { class: 'chip-s' }, 'ended at a restart'));
@@ -286,9 +286,20 @@
 
   function details(inc) {
     const out = [];
-    if (inc.firstHop?.evidence?.impairedS && Number.isFinite(inc.firstHop.evidence.knownS)) {
+    if (inc.verdict === 'beyond_router' && inc.firstHop?.evidence?.impairedS && Number.isFinite(inc.firstHop.evidence.knownS)) {
       const e = inc.firstHop.evidence;
       out.push(el('p', {}, `ISP first hop: measured for ${Math.round(e.knownS)} of ${Math.round(e.impairedS)} s; lost ${Math.round(e.lostS)} s, late ${Math.round(e.lateS)} s, answering ${Math.round(e.okS)} s. In the 10 minutes before: ${Math.round(e.baselineOkS)} of ${Math.round(e.baselineKnownS)} s answered.`));
+    }
+    if (inc.stallChecks) {
+      const { routerDns, publicDns, web } = inc.stallChecks;
+      const result = (label, c) => {
+        if (!c.attempts) return `${label}: not sampled`;
+        const timing = c.maxOkMs == null ? '' : `, slowest success ${ms(c.maxOkMs)}`;
+        const steps = c.steps?.length ? ` at ${c.steps.join(', ')}` : '';
+        return `${label}: ${c.failed} of ${c.attempts} failed${steps}${timing}`;
+      };
+      out.push(el('strong', {}, 'Checks started during stalls'),
+        el('div', {}, result('Router DNS', routerDns)), el('div', {}, result('Public DNS', publicDns)), el('div', {}, result('HTTPS', web)));
     }
     if (inc.probes) {
       const table = el('table');
