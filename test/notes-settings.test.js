@@ -12,7 +12,7 @@ const { createNotes } = require('../lib/notes');
 const { TUNABLE, createSettings } = require('../lib/settings');
 const { DEFAULTS: STATUS_DEFAULTS } = require('../lib/status');
 const { createSuiteIdentity } = require('../lib/suite-identity');
-const { createServer, describeLanTargets, homeServerLan, lanTargetConfig, probeTargets } = require('../server');
+const { createServer, describeLanTargets, homeServerLan, lanTargetConfig, lateLanTargets, probeTargets, startupLanTargets } = require('../server');
 
 const made = [];
 test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
@@ -233,4 +233,23 @@ test('a token with a different byte length is refused, not a crash; 413 and 415 
   } finally {
     if (prior === undefined) delete process.env.ADMIN_TOKEN; else process.env.ADMIN_TOKEN = prior;
   }
+});
+
+test('a gateway missing at boot is looked for again, and one in use is never replaced', () => {
+  let pins = {};
+  const settings = { lanPins: () => ({ ...pins }) };
+  const env = { INTERNET_TARGETS: '1.1.1.1' };
+  const interfaces = { eth0: [{ family: 'IPv4', address: '192.168.50.20', netmask: '255.255.255.0', internal: false }] };
+  const booted = startupLanTargets(settings, env, () => null); // started before DHCP
+  assert.equal(booted.gatewayAddress, null);
+  assert.equal(lateLanTargets(booted, settings, env, () => null), null, 'still no network');
+  const found = lateLanTargets(booted, settings, env, () => '192.168.50.1');
+  assert.deepEqual(found.targets.map((t) => t.label), ['lan-gateway', '1.1.1.1']);
+  assert.equal(homeServerLan(found.gatewayAddress, found.targetEnv, interfaces), '192.168.50.20');
+  assert.equal(lateLanTargets(found, settings, env, () => '192.168.60.1'), null, 'the one in use stays');
+  // A pin saved while there's no gateway needs no restart.
+  pins = { gateway: '192.168.50.1', homeServer: '192.168.50.30' };
+  const pinned = lateLanTargets(booted, settings, env, () => null);
+  assert.equal(pinned.gatewayAddress, '192.168.50.1');
+  assert.equal(describeLanTargets(settings.lanPins(), pinned.pins, { gateway: pinned.gatewayAddress, homeServer: pins.homeServer }, env).homeServer.restartRequired, false);
 });

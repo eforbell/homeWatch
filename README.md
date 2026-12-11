@@ -15,7 +15,9 @@ It works even while the WAN is down. The operator gets CSV and PDF reports to se
 
 **LAN diagnostics:** Parents can open **Settings → LAN probe targets** to see whether the
 gateway and home server were detected. When needed, pin the gateway used by the collector
-and the server address used by room probes. Save, then restart Home Watch in Home Base.
+and the server address used by room probes. Save, then restart Home Watch in Home Base. If no
+gateway was found when Home Watch started (the network wasn't up yet), it keeps looking every
+10 seconds and needs no restart.
 These pins only affect monitoring. Clear them to fall back to `LAN_GATEWAY` and
 `HOME_SERVER_LAN` from deployment configuration, or automatic detection if unset.
 

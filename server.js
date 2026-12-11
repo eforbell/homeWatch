@@ -523,11 +523,20 @@ function lanTargetConfig(saved, env = process.env) {
   };
 }
 
-function startupLanTargets(settings, env = process.env) {
+function startupLanTargets(settings, env = process.env, detectGateway = detectDefaultGateway) {
   const pins = settings.lanPins();
   const targetEnv = lanTargetConfig(pins, env);
-  const targets = probeTargets(targetEnv);
+  const targets = probeTargets(targetEnv, detectGateway);
   return { pins, targetEnv, targets, gatewayAddress: targets.find((t) => t.label === 'lan-gateway')?.address ?? null };
+}
+
+// At boot the app can start before the network has an address, and finds no gateway. Looked for again until there is
+// one (pins saved meanwhile count): the new targets, or null while there's nothing new. A gateway already in use is
+// never replaced here.
+function lateLanTargets(active, settings, env = process.env, detectGateway = detectDefaultGateway) {
+  if (active.gatewayAddress) return null;
+  const next = startupLanTargets(settings, env, detectGateway);
+  return next.gatewayAddress ? next : null;
 }
 
 function describeLanTargets(saved, active, addresses, env = process.env) {
@@ -710,7 +719,7 @@ async function main() {
     if (roomsCache.view && at - roomsCache.at < 15) return roomsCache.view;
     const { intervalsS, spikeMs } = probeSettings();
     const view = roomsView({ layout: topology.describe({ full: true }), minutes: ingest.minutes({ from: at - ROOMS_WINDOW_S, to: at }),
-      live: (id) => ingest.status(id), internet: internetFrom(collector.latest()), now: at, intervalsS, spikeMs });
+      live: (id) => ingest.status(id), internet: internetFrom(collector.latest()), now: at, intervalsS, spikeMs, homeServerKnown: Boolean(lanAddress()) });
     roomsCache = { at, view };
     return view;
   };
@@ -736,6 +745,17 @@ async function main() {
   };
   homeServerLan(activeLan.gatewayAddress, activeLan.targetEnv); // a bad HOME_SERVER_LAN refuses to start
   lanAddress();
+  // Puts LAN targets in force everywhere they're used: the classifier, the probes' settings, the DNS probe and the
+  // ICMP sender. (The first hop is found from the default route itself.)
+  const adoptLan = (next) => {
+    activeLan = next;
+    config.targets.gateway = gatewayLabel();
+    lan = { address: undefined, at: 0 };
+    lanAddress();
+    roomsChanged();
+    dnsProbe = createDnsProbe({ routerAddress: activeLan.gatewayAddress, record });
+    probe.setTargets(withHop(firstHop.current().address));
+  };
   const probes = {
     rooms,
     roomHistory: roomHistoryFor,
@@ -774,14 +794,10 @@ async function main() {
       onAdopt: () => {
         // Snapshot pins take effect on this boot, before replay and before any sender starts.
         settings.reload();
-        activeLan = startupLanTargets(settings);
-        config.targets.gateway = gatewayLabel();
-        homeServerLan(activeLan.gatewayAddress, activeLan.targetEnv);
-        lan = { address: undefined, at: 0 };
-        lanAddress();
+        const restored = startupLanTargets(settings);
+        homeServerLan(restored.gatewayAddress, restored.targetEnv);
         firstHop = makeFirstHop(lastEvent('first_hop'));
-        probe.setTargets(withHop(firstHop.current().address));
-        dnsProbe = createDnsProbe({ routerAddress: activeLan.gatewayAddress, record });
+        adoptLan(restored);
         applySettings();
       },
     }).finally(() => { state.restoring = false; });
@@ -809,6 +825,12 @@ async function main() {
     if (closed.length) await publisher.publish();
   });
   const clips = every(60 * 1000, 'cutting clips', () => compactor.runClipJobs());
+  every(10 * 1000, 'finding the LAN gateway', () => {
+    const next = lateLanTargets(activeLan, settings);
+    if (!next) return;
+    adoptLan(next);
+    console.log(`[home-watch] LAN gateway found after start; probing ${activeLan.targets.map((t) => t.label).join(', ')}`);
+  });
   every(10 * 1000, 'the DNS probe', () => dnsProbe.runRound());
   every(30 * 1000, 'the Web probe', () => webProbe.runRound());
   every(30 * 1000, 'checking the default route', () => firstHop.checkRoute());
@@ -845,4 +867,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { acquireLock, createServer, describeLanTargets, homeServerLan, lanTargetConfig, listen, listenTarget, parseDefaultGateway, probeTargets, startupLanTargets, storeConfig };
+module.exports = { acquireLock, createServer, describeLanTargets, homeServerLan, lanTargetConfig, lateLanTargets, listen, listenTarget, parseDefaultGateway, probeTargets, startupLanTargets, storeConfig };

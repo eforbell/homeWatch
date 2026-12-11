@@ -80,14 +80,18 @@ test('room status words', () => {
   assert.equal(status({ internet: stall, minutes: spiky }), 'spiky_internet');
   // A stall before the window doesn't count.
   assert.equal(status({ internet: { impaired: [[T - 300, T - 200]], known: steady.known } }), 'smooth');
-  // Quiet: last heard over 5 minutes ago, or away from home, or no device has measured anything.
+  // Quiet: last heard over 5 minutes ago, or away from home.
   assert.equal(status({ live: heard({ lastHeard: NOW - 301 }) }), 'quiet');
   assert.equal(status({ live: heard({ state: 'away' }) }), 'quiet');
   assert.equal(status({ live: heard({ state: 'new_router' }) }), 'quiet');
   // "unknown" is a few seconds of re-checking after a network change: it still counts, with its minutes.
   assert.equal(status({ live: heard({ state: 'unknown' }), minutes: fifteen({ spikes: 30 }) }), 'spiky');
   assert.equal(status({ live: () => null }), 'quiet');
-  assert.equal(status({ minutes: [] }), 'quiet');
+  // Reporting with no readings of the house (Home Watch has no LAN address to give it): not offline, nothing to judge.
+  assert.equal(status({ minutes: [] }), 'few');
+  assert.equal(status({ minutes: [], live: heard({ lastHeard: NOW - 301 }) }), 'quiet');
+  assert.equal(view().homeServerKnown, true);
+  assert.equal(view({ homeServerKnown: false }).homeServerKnown, false);
   // Under 5 minutes measured in the window (a Mac waking for its mail, or going to sleep): too little to judge,
   // however laggy those few minutes were.
   const brief = fifteen({ spikes: 30 }).slice(-4);
@@ -138,7 +142,7 @@ test('a room adds its devices; one spiky device makes it spiky; devices elsewher
   assert.deepEqual(room.devices.map((d) => d.house.clean), [true, false]);
   assert.equal(unplaced.id, null);
   assert.deepEqual(unplaced.devices.map((d) => d.name), ['Nowhere']);
-  assert.equal(unplaced.status, 'quiet');
+  assert.equal(unplaced.status, 'few'); // reporting, nothing measured
   assert.equal('merged' in room.devices[0], false);
 });
 
