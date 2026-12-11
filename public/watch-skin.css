@@ -171,6 +171,14 @@ details[open] > summary .section-title::after { content: ' ▾'; }
 .room-device { display: grid; gap: 1px; min-width: 0; }
 .room-device-name { font-size: 0.9rem; font-weight: 600; }
 .room-device-detail { font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
+.room-paths { min-width: 0; }
+.room-paths summary { color: var(--accent); font-size: 0.85rem; padding: 10px 0; }
+.room-paths summary::after { content: ' ▸'; }
+.room-paths[open] summary::after { content: ' ▾'; }
+.room-paths table { width: 100%; border-collapse: collapse; font-size: 0.78rem; font-variant-numeric: tabular-nums; }
+.room-paths th, .room-paths td { padding: 4px 0 4px 4px; text-align: right; border-bottom: 1px solid var(--border-subtle); }
+.room-paths th:first-child { text-align: left; padding-left: 0; color: var(--muted); font-weight: 400; }
+.room-paths .fine { margin: 8px 0; font-size: 0.78rem; }
 .room-device.is-warn .room-device-name { color: var(--warn); }
 
 /* A room's history (tap a room): it takes the whole row, so the strips have the card's full width. */

@@ -806,7 +806,7 @@
   });
 
   // ── Rooms ────────────────────────────────────────────────────────────────────────────────────────────
-  const ROOM_WORDS = { smooth: 'Good Wi-Fi', spiky: 'Laggy Wi-Fi', internet: 'Slow internet', quiet: 'Probe offline', few: 'Not enough data', empty: 'No probe' };
+  const ROOM_WORDS = { smooth: 'Good local connection', spiky: 'Local lag', internet: 'Slow internet', quiet: 'Probe offline', few: 'Not enough data', empty: 'No probe' };
   const ROOM_TONES = { smooth: 'ok', spiky: 'warn', internet: 'warn', spiky_internet: 'bad', quiet: 'off', few: 'off', empty: 'off' };
   const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   // Measured long enough in the window to be judged (the server's rule: a Mac waking for a moment isn't).
@@ -832,18 +832,17 @@
   }
 
   // What a room's not-clean connection is, in the household's words: "laggy" for slow or jumpy replies, "dropouts"
-  // for lost ones and gaps; Wi-Fi unless the device is known to be wired.
+  // for lost ones and gaps. Both the radio and the backhaul may be on this path.
   function worstOf(room, body) {
     return room.devices.filter((d) => judged(d, body) && !d.house.clean).sort((a, b) => b.house.spikeShare - a.house.spikeShare)[0] || null;
   }
   function troubleWords(d, body) {
     const h = d.house;
     const laggy = h.spikeShare >= body.clean.spikeShare || (h.jitterMs != null && h.jitterMs >= body.clean.jitterMs);
-    if (d.link === 'wired') return laggy ? 'Laggy connection' : 'Connection dropouts';
-    return laggy ? 'Laggy Wi-Fi' : 'Wi-Fi dropouts';
+    return laggy ? 'Local lag' : 'Local dropouts';
   }
   // The pills on a room card: one per trouble, so the room's own Wi-Fi and the house internet read apart
-  // ("Laggy Wi-Fi", "Slow internet", or both), else one word for how it is (Good Wi-Fi, Probe offline, Not enough data, No probe).
+  // ("Local lag", "Slow internet", or both), else one word for how it is.
   function roomPills(room, body) {
     const worst = (room.status === 'spiky' || room.status === 'spiky_internet') ? worstOf(room, body) : null;
     const pills = [];
@@ -852,9 +851,7 @@
     if (pills.length) return pills;
     // The house internet is known whatever this room's probes did: a quiet room or one without enough data still
     // gets its pill when the internet stalled.
-    // Good Wi-Fi, or a good connection when every probe judged here is on a cable.
-    const wiredOnly = room.status === 'smooth' && room.devices.filter((d) => judged(d, body)).every((d) => d.link === 'wired');
-    const own = { text: wiredOnly ? 'Good connection' : ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
+    const own = { text: ROOM_WORDS[room.status] || room.status, tone: ROOM_TONES[room.status] || 'off' };
     const stalled = (room.status === 'few' || room.status === 'quiet') && body.internet?.impairedS > 0;
     return stalled ? [own, { text: ROOM_WORDS.internet, tone: 'warn' }] : [own];
   }
@@ -862,7 +859,9 @@
   function roomSentence(room, body) {
     const stalled = body.internet ? `the house internet stalled for ${secs(body.internet.impairedS)}` : '';
     // Without the internet's own readings yet, nothing is claimed about it.
-    const steadyInternet = body.internet ? ', while the house internet was steady' : '';
+    const steadyInternet = body.internet?.knownS > 0
+      ? `. No house internet stalls detected (monitored ${body.internet.knownS} of ${body.windowS} seconds)`
+      : '. No house internet readings available';
     const worst = worstOf(room, body);
     const why = worst ? troubles(worst.house, body).join('; ') : '';
     const who = worst && room.devices.filter((d) => judged(d, body)).length > 1 ? ` on ${worst.name}` : '';
@@ -903,6 +902,38 @@
     return parts.join(' · ');
   }
 
+  // One probe, three independent paths. A single public destination is not the house quorum.
+  function pathComparison(d, body) {
+    const box = el('details', { class: 'room-paths', 'data-device': d.id });
+    const summary = el('summary', { 'aria-label': `Compare paths for ${d.name}` }, 'Compare paths');
+    const table = el('table', { 'aria-label': `Round trips from ${d.name} in this room over the last ${secs(body.windowS)}` });
+    const head = el('tr');
+    for (const label of ['To', 'Server', 'Router', 'Public']) head.append(el('th', { scope: 'col' }, label));
+    table.append(head);
+    const row = (name, value) => {
+      const tr = el('tr');
+      tr.append(el('th', { scope: 'row' }, name));
+      for (const path of [d.house, d.router, d.internet]) tr.append(el('td', {}, path ? value(path) : '—'));
+      table.append(tr);
+    };
+    row('Minutes', (p) => p.minutes);
+    row('Sent', (p) => p.sends);
+    row('Median', (p) => ms(p.medianMs));
+    row('95th pct', (p) => ms(p.p95Ms));
+    row('Worst', (p) => ms(p.maxMs));
+    row('Jitter', (p) => ms(p.jitterMs));
+    row(`Over ${body.spikeMs} ms`, (p) => p.spikes);
+    row('Lost', (p) => p.sends - p.answered);
+    row('Longest gap', (p) => `${p.gapS} s`);
+    box.append(summary, table);
+    const radio = [];
+    if (d.snrDb != null) radio.push(`signal-to-noise ${d.snrDb} dB`);
+    if (d.txRateMbps != null) radio.push(`transmit link rate ${d.txRateMbps} Mbps`);
+    if (radio.length) box.append(el('p', { class: 'fine' }, `Latest Wi-Fi: ${radio.join(' · ')}.`));
+    box.append(el('p', { class: 'fine' }, 'Public is one internet target, not the game server. Median and 95th percentile are estimates. Jitter is the average change between consecutive replies. A dash means no reading.'));
+    return box;
+  }
+
   function roomDevice(d, body) {
     const node = el('li', { class: 'room-device' });
     node.append(el('span', { class: 'room-device-name' }, d.usuallyIn ? `${d.name} (usually in ${d.usuallyIn})` : d.name));
@@ -921,6 +952,7 @@
       if (judged(d, body) && !d.house.clean) node.classList.add('is-warn');
     }
     node.append(el('span', { class: 'room-device-detail' }, parts.join(' · ')));
+    if (d.reporting && (d.house || d.router || d.internet)) node.append(pathComparison(d, body));
     return node;
   }
 
@@ -931,7 +963,9 @@
     const card = $('rooms-card');
     if (!body.ready || !body.rooms.length) { card.classList.add('hidden'); return; }
     card.classList.remove('hidden');
-    // Rebuilding the cards would drop keyboard focus from a History button: put it back on the same room's.
+    // Preserve disclosures and keyboard focus when either polling timer rebuilds the cards.
+    const expanded = [...card.querySelectorAll('.room-paths[open]')].map((box) => box.dataset.device);
+    const focusedPath = document.activeElement?.closest('.room-paths')?.dataset.device;
     const focused = document.activeElement?.classList?.contains('room-more') ? document.activeElement.dataset.room : null;
     const shown = body.rooms.filter((room) => !bare(room));
     const empty = body.rooms.filter(bare);
@@ -972,6 +1006,10 @@
       const names = empty.map((room) => room.name).join(', ');
       $('rooms').append(el('p', { class: 'fine rooms-empty' },
         `No probe yet: ${names}.${me.canAddDevice ? ' Add one under Add a device.' : ''}`));
+    }
+    for (const box of card.querySelectorAll('.room-paths')) {
+      box.open = expanded.includes(box.dataset.device);
+      if (focusedPath === box.dataset.device) box.querySelector('summary').focus({ preventScroll: true });
     }
     if (focused) $('rooms').querySelector(`.room-more[data-room="${CSS.escape(focused)}"]`)?.focus();
   }
@@ -1031,7 +1069,9 @@
     if (series && Math.abs(series.from - body.from) < 60 && Math.abs(series.to - body.to) < 60) {
       const H = 12;
       const stalls = series.points.filter((p) => p.impairedS > 0).length;
-      const house = historyStrip(H, stalls ? `House internet: stalled in ${stalls} minutes` : 'House internet: no stalls');
+      const measured = series.points.some((p) => p.knownS >= 1);
+      const house = historyStrip(H, stalls ? `House internet: stalled in ${stalls} minutes`
+        : measured ? 'House internet: no stalls in measured time' : 'House internet: not measured');
       house.append(svg('rect', { class: 'hist-none', x: 0, y: 0, width: W_HIST, height: H }));
       const w = (60 / span) * W_HIST;
       for (const p of series.points) {
@@ -1050,7 +1090,8 @@
     const y = (v) => H - 4 - (Math.log10(Math.min(Math.max(v, 1), 1000)) / 3) * (H - 10);
     if (!body.devices.length) wrap.append(el('p', { class: 'fine' }, `No probe measured from here in the ${rangeWords()}.`));
     for (const d of body.devices) {
-      const here = d.points.filter((p) => !p.elsewhere && p.medianMs != null);
+      // A bin with all sends lost was measured, even though it has no median to plot.
+      const here = d.points.filter((p) => !p.elsewhere && p.lossShare != null);
       // A stretch is laggy when its slow replies cross the line, not for one slow reply in a thousand.
       const laggy = (p) => (p.spikeShare ?? 0) >= body.clean.spikeShare;
       const spiky = here.filter(laggy).length;
@@ -1068,13 +1109,13 @@
         const x0 = x(p.t);
         if (p.elsewhere) strip.append(svg('rect', { class: 'hist-elsewhere', x: x0.toFixed(2), y: 0, width: (bw + 1).toFixed(2), height: H }));
         if (p.elsewhere || p.medianMs == null || (prevT != null && p.t - prevT > body.binS)) { if (current.length) segments.push(current); current = []; }
-        if (!p.elsewhere && p.medianMs != null) {
+        if (!p.elsewhere && p.lossShare != null) {
           strip.append(svg('rect', { class: 'hist-measured', x: x0.toFixed(2), y: 0, width: (bw + 1).toFixed(2), height: H })); // + 1: no seams between bins
           if (laggy(p)) strip.append(svg('rect', { class: 'hist-spike', x: x0.toFixed(2), y: 0, width: Math.max(bw, 1.5).toFixed(2), height: 5 }));
           if (p.lossShare >= body.clean.lossShare || p.gapS >= body.clean.gapS) {
             strip.append(svg('rect', { class: 'hist-loss', x: x0.toFixed(2), y: H - 4, width: Math.max(bw, 1.5).toFixed(2), height: 4 }));
           }
-          current.push([x0, y(p.medianMs)]);
+          if (p.medianMs != null) current.push([x0, y(p.medianMs)]);
         }
         prevT = p.t;
       }
