@@ -410,3 +410,24 @@ test('skipped minutes do not qualify a room; a fully timed-out minute is measure
   assert.equal(gap.lossShare, undefined);
   assert.deepEqual([timeout.lossShare, timeout.medianMs, timeout.gapS], [1, null, 60]);
 });
+
+test('a network recheck or stale radio snapshot keeps the last placed room without showing stale radio data', () => {
+  const rooms = [{ id: 'r1', name: 'Office' }, { id: 'r2', name: 'Den' }];
+  const accessPoints = [{ name: 'Den mesh', roomId: 'r2', channels: [{ band: '5', channel: 36 }] }];
+  const rows = fifteen().map((m, i) => ({ ...m, batch: 'b' + i }));
+  const radio = { link: 'wifi', band: '5', channel: 36, rssiDbm: -60, noiseDbm: -90 };
+  for (const latest of [{ state: 'unknown', wifi: { ...radio, t: NOW - 10 } },
+    { state: 'home', wifi: { ...radio, t: NOW - 400 } }, { state: 'home', wifi: null }]) {
+    const readings = new Map([['aaaaaaaaaaaa', rows.map((m, i) => ({ t: m.t + 60, batch: m.batch,
+      ...(i === 14 ? latest : { state: 'home', wifi: radio }) }))]]);
+    const args = { layout: layout({ rooms, accessPoints }), minutes: rows, readings };
+    const [office, den] = view({ ...args, live: heard(latest) }).rooms;
+    assert.equal(office.elsewhere[0]?.room, 'Den');
+    assert.equal(den.devices[0].house.minutes, 15);
+    assert.equal(den.devices[0].accessPoint, null);
+    assert.equal(den.devices[0].snrDb, null);
+    // A current, explicit wired reading takes precedence even before there are new minutes.
+    assert.equal(view({ ...args, live: heard({ wifi: { link: 'wired', t: NOW - 1 } }) }).rooms[0].status, 'few');
+    assert.equal(view({ ...args, live: heard({ state: 'away' }) }).rooms[0].status, 'quiet');
+  }
+});
