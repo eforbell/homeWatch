@@ -719,6 +719,7 @@ async function main() {
     if (roomsCache.view && at - roomsCache.at < 15) return roomsCache.view;
     const { intervalsS, spikeMs } = probeSettings();
     const view = roomsView({ layout: topology.describe({ full: true }), minutes: ingest.minutes({ from: at - ROOMS_WINDOW_S, to: at }),
+      readings: ingest.readings({ from: at - ROOMS_WINDOW_S - 600, to: at + 600 }),
       live: (id) => ingest.status(id), internet: internetFrom(collector.latest()), now: at, intervalsS, spikeMs, homeServerKnown: Boolean(lanAddress()) });
     roomsCache = { at, view };
     return view;

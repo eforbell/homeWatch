@@ -354,3 +354,80 @@ test("placement: by its own batch after an outage; a reading that can't tell kee
   assert.deepEqual(up.devices[0].points.map((p) => (p.elsewhere ? 'elsewhere' : 'here')), ['elsewhere', 'here']);
   assert.deepEqual(up.devices[0].moves.map((m) => [m.kind, m.accessPoint, m.room]), [['wifi', null, 'Upstairs']]);
 });
+
+test('path comparison keeps the three targets, sample sizes, jitter and tails separate', () => {
+  const router = minute(10, { target: 'lan-gateway', scheduled: 60, answered: 59, missed: 1,
+    hist: { [bucketOf(2)]: 55, [bucketOf(80)]: 4 }, maxRtt: 80, jitterPairs: 0, jitterSum: 0 });
+  const external = minute(10, { target: 'internet', scheduled: 60, answered: 0, timedOut: 60,
+    lossRunMax: 60, hist: {}, jitterSum: 0, jitterPairs: 0, minRtt: null, maxRtt: null });
+  const d = view({ minutes: [...fifteen(), router, external] }).rooms[0].devices[0];
+  assert.equal(d.house.sends, 4500);
+  assert.ok(d.house.p95Ms < 7);
+  assert.equal(d.router.sends, 59);
+  assert.equal(d.router.lossShare, 0);
+  assert.equal(d.router.jitterMs, null);
+  assert.ok(d.router.p95Ms >= 80);
+  assert.deepEqual([d.internet.p95Ms, d.internet.maxMs, d.internet.gapS, d.internet.lossShare], [null, null, 60, 1]);
+  assert.equal(view().rooms[0].devices[0].internet, null);
+});
+
+test('the overview counts only minutes from this room, including on the other two paths', () => {
+  const rooms = [{ id: 'r1', name: 'Office' }, { id: 'r2', name: 'Den' }];
+  const accessPoints = [{ name: 'Downstairs', roomId: 'r2', channels: [{ band: '5', channel: 36 }] }];
+  const wifi = { t: NOW - 15, link: 'wifi', band: '5', channel: 36 };
+  const rows = fifteen().map((m, i) => ({ ...m, batch: 'b' + i, spikes: i < 10 ? 100 : 0 }));
+  const readings = new Map([['aaaaaaaaaaaa', rows.map((m, i) => ({ t: m.t + 60, batch: m.batch, state: 'home',
+    wifi: i < 10 ? { link: 'wired' } : wifi }))]]);
+  const here = (minutes) => view({ minutes, readings, layout: layout({ rooms, accessPoints }), live: heard({ wifi }) }).rooms[1];
+  const room = here([...rows, { ...rows[0], target: 'internet' }, { ...rows[14], target: 'lan-gateway' }]);
+  const d = room.devices[0];
+  assert.equal(room.status, 'smooth');
+  assert.deepEqual([d.house.minutes, d.house.spikes, d.router.minutes, d.internet], [5, 0, 1, null]);
+  assert.equal(here(rows.slice(0, -1)).status, 'few');
+});
+
+test('only a fresh verified home radio reading contributes SNR and negotiated transmit rate', () => {
+  const wifi = { t: NOW - 15, link: 'wifi', band: '5', rssiDbm: -60, noiseDbm: -93, txRateMbps: 780, channel: 149 };
+  const get = (over, state = 'home') => {
+    const d = view({ live: heard({ wifi: { ...wifi, ...over }, state }) }).rooms[0].devices[0];
+    for (const field of ['channel', 'rssiDbm', 'noiseDbm', 'bssid']) assert.equal(field in d, false);
+    return [d.snrDb, d.txRateMbps];
+  };
+  assert.deepEqual(get({}), [33, 780]);
+  assert.deepEqual(get({ noiseDbm: null }), [null, 780]);
+  assert.deepEqual(get({ rssiDbm: 0, txRateMbps: 0 }), [null, null]);
+  for (const o of [{ link: 'wired' }, { t: NOW - 400 }, { t: NOW + 600 }, { t: null }]) assert.deepEqual(get(o), [null, null]);
+  for (const state of ['unknown', 'away', 'new_router']) assert.deepEqual(get({}, state), [null, null]);
+});
+
+test('skipped minutes do not qualify a room; a fully timed-out minute is measured in history', () => {
+  const skipped = minute(8, { answered: 0, hist: {}, missed: 300 });
+  assert.equal(view({ minutes: [...fifteen().slice(-4), skipped] }).rooms[0].status, 'few');
+  const lost = minute(9, { answered: 0, timedOut: 300, lossRunMax: 300, hist: {}, jitterPairs: 0, maxRtt: null });
+  const h = roomHistory({ layout: layout(), roomId: 'r1', minutes: [skipped, lost], readings: new Map(),
+    from: T, to: NOW, binS: 60, intervalsS: INTERVALS, spikeMs: 100 });
+  const [gap, timeout] = h.devices[0].points;
+  assert.equal(gap.lossShare, undefined);
+  assert.deepEqual([timeout.lossShare, timeout.medianMs, timeout.gapS], [1, null, 60]);
+});
+
+test('a network recheck or stale radio snapshot keeps the last placed room without showing stale radio data', () => {
+  const rooms = [{ id: 'r1', name: 'Office' }, { id: 'r2', name: 'Den' }];
+  const accessPoints = [{ name: 'Den mesh', roomId: 'r2', channels: [{ band: '5', channel: 36 }] }];
+  const rows = fifteen().map((m, i) => ({ ...m, batch: 'b' + i }));
+  const radio = { link: 'wifi', band: '5', channel: 36, rssiDbm: -60, noiseDbm: -90 };
+  for (const latest of [{ state: 'unknown', wifi: { ...radio, t: NOW - 10 } },
+    { state: 'home', wifi: { ...radio, t: NOW - 400 } }, { state: 'home', wifi: null }]) {
+    const readings = new Map([['aaaaaaaaaaaa', rows.map((m, i) => ({ t: m.t + 60, batch: m.batch,
+      ...(i === 14 ? latest : { state: 'home', wifi: radio }) }))]]);
+    const args = { layout: layout({ rooms, accessPoints }), minutes: rows, readings };
+    const [office, den] = view({ ...args, live: heard(latest) }).rooms;
+    assert.equal(office.elsewhere[0]?.room, 'Den');
+    assert.equal(den.devices[0].house.minutes, 15);
+    assert.equal(den.devices[0].accessPoint, null);
+    assert.equal(den.devices[0].snrDb, null);
+    // A current, explicit wired reading takes precedence even before there are new minutes.
+    assert.equal(view({ ...args, live: heard({ wifi: { link: 'wired', t: NOW - 1 } }) }).rooms[0].status, 'few');
+    assert.equal(view({ ...args, live: heard({ state: 'away' }) }).rooms[0].status, 'quiet');
+  }
+});
