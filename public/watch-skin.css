@@ -49,6 +49,14 @@ body { background: var(--bg); color: var(--text); font-family: var(--font-sans);
 .spark rect.lost { fill: var(--bad); }
 .spark rect.none { fill: var(--border-subtle); }
 
+/* Optional router measurements */
+.wan-tile { font-size: 0.8rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.wan-tile .tile-label { margin-bottom: 6px; }
+.wan-tile .fine { margin-top: 4px; font-size: 0.75rem; }
+#load-comparison { margin-top: 14px; border-top: 1px solid var(--border-subtle); padding-top: 12px; font-size: 0.9rem; }
+#load-comparison h3 { font-size: 1rem; margin: 0 0 6px; }
+#load-comparison p { margin: 3px 0; }
+
 /* Segmented control */
 .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-pill); overflow: hidden; }
 .segmented button { background: transparent; border: 0; color: var(--muted); font: inherit; font-size: 0.85rem; padding: 6px 14px; min-height: 34px; cursor: pointer; }

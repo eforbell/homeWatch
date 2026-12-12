@@ -189,6 +189,7 @@ test('restoring an older backup: the snapshot becomes live/, everything after it
   const archive = homeBaseBackup(dir);
   store.appendJournal({ event: 'note-like', id: 'after-watermark' });
   store.appendRaw({ type: 'clock_jump', wall: T0 + 450, deltaS: 5, reason: 'during_run' });
+  collector.record({ type: 'wan_load', from: T0 + 505, wall: T0 + 510, upMbps: 18, downMbps: 0, upPct: 90, downPct: 0 });
   advance(T0 + 1000, outage(T0 + 500, T0 + 520));
   await publisher.publish();
   await collector.stop();
@@ -213,6 +214,8 @@ test('restoring an older backup: the snapshot becomes live/, everything after it
   assert.equal(finals.length, 2);
   assert.equal(finals.filter((e) => e.rebuilt).length, 1);
   assert.ok(finals.find((e) => e.rebuilt).incident.start >= watermark);
+  assert.equal(finals.find((e) => e.rebuilt).incident.wanLoad.during.upPct, 90);
+  assert.equal(store.readMinutes(store.dayOf(T0)).find((m) => m.t === T0 + 480).load.highBadS, 5);
   assert.equal(journal.filter((e) => e.event === 'clip_job').length, 2);
   assert.equal(after.lastRestore().state, 'done');
   await store.flush();

@@ -13,6 +13,9 @@ layer of the path:
 Anyone on the LAN or the tailnet can open one fast page and see a live verdict, latency history and incidents.
 It works even while the WAN is down. The operator gets CSV and PDF reports to send their ISP.
 
+**WAN load (optional):** [Set up router counters](docs/wan-load.md) to compare upload and
+download with stalls. Off by default; requires a verified SNMPv3 WAN interface.
+
 **LAN diagnostics:** Parents can open **Settings → LAN probe targets** to see whether the
 gateway and home server were detected. When needed, pin the gateway used by the collector
 and the server address used by room probes. Save, then restart Home Watch in Home Base. If no

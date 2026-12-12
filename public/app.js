@@ -92,8 +92,24 @@
 
     const tiles = $('tiles');
     tiles.replaceChildren(...body.tiles.map(tile));
+    if (body.wan) tiles.append(wanTile(body.wan));
     const n = body.outstanding;
     $('updated').textContent = `Updated ${clock(body.generatedAt)}${n ? ` · ${n} ${n === 1 ? 'reply' : 'replies'} awaited` : ''}`;
+  }
+
+  function wanTile(w) {
+    const node = el('div', { class: 'tile wan-tile' });
+    node.append(el('div', { class: 'tile-label' }, 'WAN load'));
+    if (w.state === 'ok') {
+      const row = (label, speed, percent) => el('div', {}, `${label} ${speed.toFixed(1)} · ${Math.round(percent)}%`);
+      node.append(row('Up', w.upMbps, w.upPct), row('Down', w.downMbps, w.downPct),
+        el('div', { class: 'fine' }, 'Mbps · % of plan'));
+    } else {
+      const message = { configuration: 'Check WAN configuration', missing: 'snmpget not installed',
+        warming: 'Waiting for two readings', interface: 'Check WAN interface and counters' };
+      node.append(el('div', { class: 'fine' }, message[w.state] || 'Router counters unavailable'));
+    }
+    return node;
   }
 
   function tile(t) {
@@ -202,6 +218,16 @@
       node.append(label);
     }
     $('strip').replaceChildren(node);
+    const box = $('load-comparison');
+    box.classList.toggle('hidden', !body.load);
+    if (body.load) {
+      const { threshold, highS, highBadS, lowerS, lowerBadS } = body.load;
+      const share = (bad, known) => known ? `${(100 * bad / known).toFixed(2)}% impaired over ${ago(known)}` : 'No readings';
+      box.replaceChildren(el('h3', {}, 'WAN load and stalls'),
+        el('p', {}, `High load: ${share(highBadS, highS)}`),
+        el('p', {}, `Lower load: ${share(lowerBadS, lowerS)}`),
+        el('p', { class: 'fine' }, `High means at least ${threshold}% of the configured upload or download speed. Only time measured by both checks counts. Stalls can also reduce traffic.`));
+    }
   }
 
   // ── The heatmap ──────────────────────────────────────────────────────────────────────────────────────
@@ -289,6 +315,14 @@
     if (inc.verdict === 'beyond_router' && inc.firstHop?.evidence?.impairedS && Number.isFinite(inc.firstHop.evidence.knownS)) {
       const e = inc.firstHop.evidence;
       out.push(el('p', {}, `ISP first hop: measured for ${Math.round(e.knownS)} of ${Math.round(e.impairedS)} s; lost ${Math.round(e.lostS)} s, late ${Math.round(e.lateS)} s, answering ${Math.round(e.okS)} s. In the 10 minutes before: ${Math.round(e.baselineOkS)} of ${Math.round(e.baselineKnownS)} s answered.`));
+    }
+    if (inc.wanLoad) {
+      const rate = (mbps, percent) => `${mbps.toFixed(1)}\u00a0Mbps · ${Math.round(percent)}%`;
+      const line = (label, w, span) => el('div', {}, w
+        ? `${label}: ↑ ${rate(w.upMbps, w.upPct)} · ↓ ${rate(w.downMbps, w.downPct)} (measured ${w.knownS.toFixed(1)} of ${span.toFixed(1)} s)`
+        : `${label}: not measured`);
+      out.push(el('strong', {}, 'Peak WAN load · about 5 s per reading'),
+        line('30 s before', inc.wanLoad.before, 30), line('During stalls', inc.wanLoad.during, inc.impairedS));
     }
     if (inc.stallChecks) {
       const { routerDns, publicDns, web } = inc.stallChecks;

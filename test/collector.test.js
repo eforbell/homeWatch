@@ -90,6 +90,7 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
   let probe = fakeProbe();
   let collector = createCollector({ store, probe, config: CONFIG, now: () => clock.now, timers: noTimers });
   await collector.start();
+  collector.record({ type: 'wan_load', from: T0 + 100, wall: T0 + 105, upMbps: 18, downMbps: 0, upPct: 90, downPct: 0 });
   drive(collector, probe, ledger({ to: 150, lost }), clock, T0 + 150);
   await store.writeHeartbeat(T0 + 150);
   await store.flush();
@@ -111,6 +112,8 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
   const journal = store.readJournal();
   const restarted = journal.find((e) => e.event === 'closed_at_restart');
   assert.ok(restarted);
+  assert.equal(journal.find((e) => e.event === 'open').incident.wanLoad.during.upPct, 90);
+  assert.equal(restarted.incident.wanLoad, null, 'the heartbeat changed the range');
   assert.equal(restarted.at, T0 + 150);
   assert.equal(restarted.incident.closedAt, T0 + 150);
   assert.equal(restarted.incident.end, T0 + 150, 'still impaired at the heartbeat');
