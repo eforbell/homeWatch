@@ -30,7 +30,7 @@ function fakeProbe() {
 
 // Runs a collector over [start, end) seconds of synthetic pings (an outage where `lost` says), so raw/, minutes and
 // the journal hold real data.
-async function collect(dir, { start, end, lost = () => false, timezone = 'UTC' }) {
+async function collect(dir, { start, end, lost = () => false, withLoad = false, timezone = 'UTC' }) {
   const clock = { now: start };
   const store = createStore({ dir, timezone, node: 'n1', flushMs: 0, syncMs: 0 });
   const probe = fakeProbe();
@@ -45,6 +45,9 @@ async function collect(dir, { start, end, lost = () => false, timezone = 'UTC' }
       probe.emit('record', lost(target, t) ? { type: 'final', session: 's1', target, seq, sendWall, outcome: 'lost' }
         : { type: 'final', session: 's1', target, seq, sendWall, outcome: 'on_time', rttMs: 20, replyWall: sendWall + 0.02 });
     });
+    if (withLoad && t > start && (t - start) % 5 === 0) {
+      collector.record({ type: 'wan_load', from: t - 5, wall: t, upMbps: 18, downMbps: 0, upPct: 90, downPct: 0 });
+    }
     if ((t - start) % 2 === 0) collector.evaluate();
     if ((t - start) % 10 === 0) collector.writeMinutes();
   }
@@ -57,7 +60,7 @@ const tmp = () => mkdtemp(path.join(os.tmpdir(), 'hw-compact-'));
 test('closing a day: hours from its minutes, the day gzipped, readable as before, and closed only once', async () => {
   const dir = tmp();
   // 23:50 to 00:10 across midnight, so the 15th has data and the 16th starts.
-  await collect(dir, { start: DAY0 + 86400 - 600, end: DAY0 + 86400 + 600, lost: (t, s) => INTERNET.includes(t) && s >= DAY0 + 86400 - 300 && s < DAY0 + 86400 - 290 });
+  await collect(dir, { start: DAY0 + 86400 - 600, end: DAY0 + 86400 + 600, withLoad: true, lost: (t, s) => INTERNET.includes(t) && s >= DAY0 + 86400 - 300 && s < DAY0 + 86400 - 290 });
   const store = createStore({ dir, timezone: 'UTC', flushMs: 0, syncMs: 0 });
   const before = store.readRaw(DAY0 + 86400 - 600, DAY0 + 86400).length;
   const minutesBefore = store.readMinutes('2027-01-15');
@@ -82,6 +85,9 @@ test('closing a day: hours from its minutes, the day gzipped, readable as before
   assert.equal(h23.minutes, minutesBefore.length);
   assert.equal(h23.probes['1.1.1.1'].sent, minutesBefore.reduce((n, m) => n + m.probes['1.1.1.1'].sent, 0), 'hours add minutes exactly');
   assert.ok(h23.quorum.impairedS >= 10);
+  assert.ok(h23.load.highBadS > 0 && h23.load.unclassifiedBadS > 0);
+  assert.equal(h23.load.lowerS, 0);
+  assert.ok(Math.abs(h23.load.highBadS + h23.load.unclassifiedBadS - h23.quorum.impairedS) < 0.01);
 
   const again = await compactor.closeDueDays();
   assert.deepEqual(again.closed, [], 'closed once');

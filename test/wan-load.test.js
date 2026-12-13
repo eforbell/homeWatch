@@ -15,7 +15,7 @@ const config = { host: '192.168.1.1', ifIndex: 7, ifName: 'wan0', uploadMbps: 20
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-wan-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const save = (cfg) => fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const save = (cfg) => fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg), { mode: 0o600 });
   const conf = path.join(dir, 'snmp.conf');
   fs.writeFileSync(conf, 'defPassphrase private-test-value', { mode: 0o600 });
   const records = [];
@@ -39,6 +39,32 @@ test('opt in locally; invalid host, interface, capacity or exposed credential fi
   fs.chmodSync(conf, 0o644);
   assert.equal(make().status().state, 'configuration');
   assert.equal(calls.length, 0);
+});
+
+test('the private directory and both settings files must not be shared or symlinks', (t) => {
+  const { dir, conf, save, make } = fixture(t);
+  save(config);
+  const json = path.join(dir, 'config.json');
+  for (const file of [dir, json, conf]) {
+    const mode = fs.statSync(file).mode & 0o777;
+    fs.chmodSync(file, mode | 0o020);
+    assert.equal(make().status().state, 'configuration');
+    fs.chmodSync(file, mode);
+  }
+  fs.renameSync(json, json + '.real');
+  fs.symlinkSync(json + '.real', json);
+  assert.equal(make().status().state, 'configuration');
+});
+
+test('a changed credential directory blocks subsequent invocations', async (t) => {
+  const { save, dir, make, calls } = fixture(t);
+  save(config);
+  const wan = make(() => reply(5000));
+  await wan.poll();
+  fs.chmodSync(dir, 0o770);
+  await wan.poll();
+  assert.equal(calls.length, 1);
+  assert.equal(wan.status().state, 'configuration');
 });
 
 const base = 10000000000000000000n;
@@ -131,6 +157,29 @@ test('poll failures reset baseline, are redacted and do not allow overlapping ca
   assert.equal(records.length, 0);
 });
 
+test('three invalid intervals are not a perpetual warmup; a valid pair clears the warning', async (t) => {
+  const { save, make, clock, records } = fixture(t);
+  save(config);
+  let reset = 0;
+  const wan = make(() => reply(clock.at * 100, { reset }));
+  await wan.poll();
+  for (reset = 1; reset <= 3; reset++) {
+    clock.at += 5;
+    await wan.poll();
+    assert.equal(wan.status().state, reset === 3 ? 'inconsistent' : 'warming');
+  }
+  assert.equal(records.length, 0);
+  reset = 3;
+  clock.at += 5;
+  await wan.poll();
+  assert.equal(wan.status().state, 'ok');
+  assert.equal(wan.status().unchanged, true);
+  reset++;
+  clock.at += 5;
+  await wan.poll();
+  assert.equal(wan.status().state, 'warming');
+});
+
 function rate(from, up, down = 0) {
   return { type: 'wan_load', from, wall: from + 5, upMbps: up, downMbps: down, upPct: up * 5, downPct: down / 5 };
 }
@@ -139,22 +188,47 @@ test('before vs during: no onset leakage into before, no merged gaps, no duplica
   const rows = rateIntervals([rate(107, 20), rate(90, 12), rate(90, 12), rate(91, 19), rate(75, 4, 50),
     rate(98, 17), rate(113, 1, 100), rate(120, 20), rate(60, 30), rate(80, -1), rate(85, NaN)], 120);
   const result = incidentLoad(rows, 100, [[100, 106], [115, 120]]);
-  assert.deepEqual(result.before, { knownS: 10, upMbps: 12, downMbps: 50, upPct: 60, downPct: 10 });
-  assert.deepEqual(result.during, { knownS: 6, upMbps: 17, downMbps: 100, upPct: 85, downPct: 20 });
+  assert.deepEqual(result.before, { knownS: 12, upMbps: 12, downMbps: 50, upPct: 60, downPct: 10 });
+  assert.deepEqual(result.during, { knownS: 6 });
   assert.equal(incidentLoad([], 100, [[100, 106]]), null);
 });
 
-test('compare matched seconds across minute boundaries, excluding missing router and quorum time', () => {
-  const result = { from: 0, now: 120, wanRates: [rate(58, 17), rate(63, 1), rate(68, 2, 450)],
-    quorum: { unknown: [[60, 61], [67, 68]], impaired: [[59, 60], [61, 64], [90, 110]] } };
+test('peaks use only whole polls, while the coverage still includes partial overlap', () => {
+  const rows = [rate(68, 20), rate(90, 6), rate(97, 17), rate(102, 2), rate(107, 19)];
+  const { before, during } = incidentLoad(rows, 100, [[100, 108]]);
+  assert.equal(before.upMbps, 6);
+  assert.equal(during.upMbps, 2);
+  assert.equal(during.knownS, 8);
+  assert.deepEqual(incidentLoad([rate(98, 17)], 100, [[100, 103]]).during, { knownS: 3 });
+});
+
+test('a ten-minute outage cannot classify itself as ten minutes of low load', () => {
+  const result = { from: 0, now: 660, wanRates: Array.from({ length: 132 }, (_, i) => rate(5 * i, i < 12 ? 19 : 0)),
+    quorum: { impaired: [[60, 660]], unknown: [] } };
+  const rows = Array.from({ length: 11 }, (_, i) => ({ t: i * 60, load: minuteExposure(result, i * 60) }));
+  assert.deepEqual(mergeRows(rows).load, { highS: 60, highBadS: 5, lowerS: 0, lowerBadS: 0, unclassifiedBadS: 595 });
+});
+
+test('use the preceding healthy interval across minute boundaries; no bridging gaps or partial evidence', () => {
+  const result = { from: 0, now: 120, wanRates: [rate(53, 17), rate(58, 1), rate(63, 1), rate(68, 1), rate(73, 2, 450),
+    rate(78, 1), rate(89, 1), rate(94, 0), rate(99, 0)],
+    quorum: { unknown: [[60, 61], [67, 68]], impaired: [[59, 60], [61, 64], [70, 71], [80, 81], [90, 91], [100, 110]] } };
   const rows = [0, 60].map((t) => ({ t, load: minuteExposure(result, t) }));
-  assert.deepEqual(rows[0].load, { highS: 2, highBadS: 1, lowerS: 0, lowerBadS: 0 });
-  const expected = { highS: 9, highBadS: 3, lowerS: 4, lowerBadS: 1 };
+  assert.deepEqual(rows[0].load, { highS: 2, highBadS: 1, lowerS: 0, lowerBadS: 0, unclassifiedBadS: 0 });
+  const expected = { highS: 9, highBadS: 4, lowerS: 0, lowerBadS: 0, unclassifiedBadS: 7 };
   assert.deepEqual(mergeRows([...rows, { t: 120 }]).load, expected);
   const store = { dayOf: () => 'day', readMinutes: () => rows };
   const api = createApi({ store, collector: { latest: () => null }, now: () => 300 });
   assert.deepEqual(api.series().load, { ...expected, threshold: 85 });
   assert.equal(minuteExposure({ ...result, wanRates: [] }, 0), null);
+  assert.equal(mergeRows([{ load: { highS: 3, highBadS: 1, lowerS: 0, lowerBadS: 0 } }]).load, undefined,
+    'do not mix old simultaneous-load totals into the new comparison');
+});
+
+test('light traffic preceding impairment counts as lower load, even if traffic subsequently rises', () => {
+  const result = { from: 0, now: 60, wanRates: [rate(5, 1), rate(10, 19)],
+    quorum: { impaired: [[12, 14]], unknown: [] } };
+  assert.deepEqual(minuteExposure(result, 0), { highS: 0, highBadS: 0, lowerS: 5, lowerBadS: 2, unclassifiedBadS: 0 });
 });
 
 test('a delayed counter result updates a closed, not yet finalized incident without changing the verdict', () => {
@@ -174,4 +248,18 @@ test('a delayed counter result updates a closed, not yet finalized incident with
   assert.equal(update.incident.verdict, first.verdict);
   assert.equal(update.incident.wanLoad.during.upPct, 90);
   assert.equal(classifier.evaluate(182).events.length, 0);
+});
+
+test('an unchanged poll cannot establish light traffic for the next interval', () => {
+  const result = { from: 0, now: 60, wanRates: [rate(5, 0), rate(10, 19)],
+    quorum: { impaired: [[12, 14]], unknown: [] } };
+  assert.deepEqual(minuteExposure(result, 0), { highS: 0, highBadS: 0, lowerS: 0, lowerBadS: 0, unclassifiedBadS: 2 });
+});
+
+test('refuse settings owned by another user, even with private mode bits', (t) => {
+  const { save, make } = fixture(t);
+  save(config);
+  const otherUid = process.getuid() + 1;
+  t.mock.method(process, 'getuid', () => otherUid);
+  assert.equal(make().status().state, 'configuration');
 });

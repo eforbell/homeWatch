@@ -100,12 +100,15 @@
   function wanTile(w) {
     const node = el('div', { class: 'tile wan-tile' });
     node.append(el('div', { class: 'tile-label' }, 'WAN load'));
-    if (w.state === 'ok') {
+    if (w.unchanged) {
+      node.append(el('div', { class: 'fine' }, 'Counters unchanged: idle or cached'));
+    } else if (w.state === 'ok') {
       const row = (label, speed, percent) => el('div', {}, `${label} ${speed.toFixed(1)} · ${Math.round(percent)}%`);
       node.append(row('Up', w.upMbps, w.upPct), row('Down', w.downMbps, w.downPct),
         el('div', { class: 'fine' }, 'Mbps · % of plan'));
     } else {
       const message = { configuration: 'Check WAN configuration', missing: 'snmpget not installed',
+        inconsistent: 'Inconsistent counters. Check router uptime and interface.',
         warming: 'Waiting for two readings', interface: 'Check WAN interface and counters' };
       node.append(el('div', { class: 'fine' }, message[w.state] || 'Router counters unavailable'));
     }
@@ -221,12 +224,14 @@
     const box = $('load-comparison');
     box.classList.toggle('hidden', !body.load);
     if (body.load) {
-      const { threshold, highS, highBadS, lowerS, lowerBadS } = body.load;
+      const { threshold, highS, highBadS, lowerS, lowerBadS, unclassifiedBadS } = body.load;
       const share = (bad, known) => known ? `${(100 * bad / known).toFixed(2)}% impaired over ${ago(known)}` : 'No readings';
       box.replaceChildren(el('h3', {}, 'WAN load and stalls'),
-        el('p', {}, `High load: ${share(highBadS, highS)}`),
-        el('p', {}, `Lower load: ${share(lowerBadS, lowerS)}`),
-        el('p', { class: 'fine' }, `High means at least ${threshold}% of the configured upload or download speed. Only time measured by both checks counts. Stalls can also reduce traffic.`));
+        el('p', {}, `After high load: ${share(highBadS, highS)}`),
+        el('p', {}, `After lower load: ${share(lowerBadS, lowerS)}`),
+        el('p', { class: 'fine' }, `Each reading is compared with the next 5 seconds. High means at least ${threshold}% of upload or download capacity.`));
+      if (unclassifiedBadS) box.append(el('p', { class: 'fine' },
+        `Excluded: ${unclassifiedBadS.toFixed(1)} s of impairment without a reliable preceding reading.`));
     }
   }
 
@@ -318,9 +323,12 @@
     }
     if (inc.wanLoad) {
       const rate = (mbps, percent) => `${mbps.toFixed(1)}\u00a0Mbps · ${Math.round(percent)}%`;
-      const line = (label, w, span) => el('div', {}, w
-        ? `${label}: ↑ ${rate(w.upMbps, w.upPct)} · ↓ ${rate(w.downMbps, w.downPct)} (measured ${w.knownS.toFixed(1)} of ${span.toFixed(1)} s)`
-        : `${label}: not measured`);
+      const line = (label, w, span) => {
+        if (!w) return el('div', {}, `${label}: not measured`);
+        const peak = w.upMbps == null ? 'no complete reading'
+          : `↑ ${rate(w.upMbps, w.upPct)} · ↓ ${rate(w.downMbps, w.downPct)}`;
+        return el('div', {}, `${label}: ${peak} (measured ${w.knownS.toFixed(1)} of ${span.toFixed(1)} s)`);
+      };
       out.push(el('strong', {}, 'Peak WAN load · about 5 s per reading'),
         line('30 s before', inc.wanLoad.before, 30), line('During stalls', inc.wanLoad.during, inc.impairedS));
     }

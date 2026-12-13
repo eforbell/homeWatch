@@ -49,7 +49,10 @@ without it.
    rates with [SRM Network Center → Status → Internet](https://kb.synology.com/en-br/SRM/help/SRM/NetworkCenter/status?version=1_3)
    during ordinary traffic. Offload, virtual interfaces and multi-WAN setups can
    make a plausible counter incomplete. Recheck after router or firmware changes.
-5. Create `wan-snmp/config.json` **last**. Replace all example values. Enter
+5. Create `wan-snmp/config.json` **last**, also with mode **0600**. Home Watch
+   checks at startup and before each poll that the service user owns both
+   files and their directory. Symlinks and group or other access are refused.
+   Replace all example values. Enter
    upload and download rates for your internet service in decimal Mbps, not
    the Ethernet port speed. Restart Home Watch in Home Base.
 
@@ -70,7 +73,19 @@ to check the JSON, private IPv4 host and file permissions. For unavailable
 counters check the client, access rules and authentication settings. An
 interface warning means the name did not match or the router did not supply all
 required values: ifName, sysUpTime, ifCounterDiscontinuityTime, ifHCInOctets
-and ifHCOutOctets. SNMP support alone does not guarantee usable WAN counters.
+and ifHCOutOctets. After three consecutive invalid intervals, **Inconsistent
+counters** replaces the startup message. Check the interface, uptime and
+counter resets. A valid pair clears the warning automatically.
+
+**Check freshness before relying on the results.** During ordinary sustained
+traffic, compare a series of five-second readings with SRM. If counters stay
+flat and then jump while SRM shows continuous traffic, they may be cached.
+Home Watch cannot distinguish a quiet link from a cached reading just from
+two equal samples. It flags unchanged counters and does not use a zero rate
+in both directions to establish lower load. An occasional large catch-up
+reading can still distort peaks. If the counter cadence is unsuitable, leave
+the feature disabled. SNMP support alone does not guarantee usable counters.
+
 To disable, move `config.json` out of that directory and restart. Historical
 measurements remain subject to normal retention.
 
@@ -78,22 +93,31 @@ measurements remain subject to normal retention.
 
 - **Right now:** upload is transmitted bytes; download is received bytes.
   Reset counters, a changed name, failed or stale polls, and timing gaps are
-  not zero traffic. A genuine idle interval is zero. Percentages can exceed
-  100% if service exceeds the configured rate.
-- **Latency → WAN load and stalls:** for the selected hour/day, compare the
-  fraction of measured time with overlapping public-target impairment at high
-  load (either direction at least 85% of its configured rate) versus below
-  that level. The PDF gives the same comparison over its report range. Only
-  periods with both valid counters and known internet quorum count. This
-  includes short impairments below the incident threshold. The 85% cutoff
-  is a comparison aid, not a diagnosis. Check both sample durations.
-- **Incidents and CSV:** compare independent upload/download peaks in the
-  30 seconds before onset and during impairment. These are poll averages, not
-  instantaneous rates. A poll crossing onset is excluded from the before
-  window. Only the portion overlapping actual impairment counts toward stall
-  coverage; clean gaps between merged stalls are excluded. A missing reading
-  is blank, not zero. Aggregate rates and percentages are visible to readers
-  and included in exports; credentials and interface identifiers are not.
+  not zero traffic. Percentages can exceed 100% if service exceeds the configured rate.
+- **Latency → WAN load and stalls:** compare the fraction of time impaired
+  **after** high versus lower load. We use the immediately preceding complete
+  interval (normally five seconds), not the throughput during a stall. High
+  means either direction reached 85% of its configured rate. The preceding
+  interval needs uninterrupted healthy public-target measurements and some
+  traffic. The next interval must be adjacent and have valid WAN counters;
+  only its measured internet time counts. The PDF uses the same calculation.
+  Comparison time may be much shorter than the selected range.
+- **Excluded time** is measured impairment with WAN readings but no reliable
+  preceding sample. For example, if a ten-minute outage starts just as a
+  high-load reading ends, the next five seconds count toward high load.
+  The other 595 seconds are excluded, not treated as low load because
+  traffic stopped. Time without WAN samples contributes to neither bucket.
+  This also covers short impairments below the incident threshold. Older
+  simultaneous-load summaries are not mixed into this comparison.
+- **Incidents and CSV:** peak upload and download are independent maxima of
+  complete polls inside the 30 seconds before onset or wholly within a stall.
+  A reading crossing onset, recovery or a clean gap adds its overlapping
+  seconds to coverage but cannot set a peak. A blank peak with coverage
+  means no complete poll fit. If a restart, restore or look-back limit
+  changes an incident's boundaries, Home Watch keeps the original pre-stall
+  readings but drops the unreliable during-stall estimate. Historical rates
+  and percentages are visible to readers and included in exports; credentials
+  and interface identifiers are not.
 - Repeated high upload **before** stalls is a reason to investigate queueing.
   Low throughput **during** a stall can be its consequence. Compare similarly
   timed quiet periods and the first-hop and HTTPS evidence before attributing
