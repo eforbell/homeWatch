@@ -57,6 +57,11 @@ async function world() {
       probe.emit('record', stalled ? { type: 'final', session: 's', target: label, seq: t, sendWall, outcome: 'lost' }
         : { type: 'final', session: 's', target: label, seq: t, sendWall, outcome: 'on_time', rttMs: 20, replyWall: sendWall + 0.02 });
     });
+    if ([290, 295, 310].includes(t - T0)) {
+      const before = t <= T0 + 295;
+      collector.record({ type: 'wan_load', from: t - 5, wall: t, upMbps: before ? 19 : 0, downMbps: 15,
+        upPct: before ? 95 : 0, downPct: 3 });
+    }
     if (t === T0 + 310) {
       collector.record({ type: 'attempt', probe: 'dns', wall: t, resolver: 'router', ok: true, ms: 3 });
       collector.record({ type: 'attempt', probe: 'dns', wall: t, resolver: CUSTOM, ok: false, step: 'dns' });
@@ -175,6 +180,9 @@ test('the reports themselves: incidents, the tier, events, notes verbatim, sampl
     assert.equal(value('https_attempts'), '1');
     assert.equal(value('https_max_success_ms'), '');
     assert.equal(value('https_failure_steps'), 'connect');
+    assert.equal(value('wan_before_30s_peak_up_pct'), '95');
+    assert.equal(value('wan_during_peak_up_mbps'), '0');
+    assert.equal(value('wan_during_known_s'), '5');
     const summary = await call(q('summary'));
     assert.equal(summary.headers['x-home-watch-tier'], 'minutes');
     assert.match(summary.headers['content-disposition'], /home-watch-minutes-/);
@@ -324,6 +332,7 @@ test('the PDF: built in a worker, same opt-ins and limits; its content carries n
     assert.equal(text.includes(EGRESS), ip, 'the egress IP only when asked');
     assert.ok(!text.includes('Parent'));
     assert.equal(data.incidents.length, 1);
+    assert.deepEqual(data.load, { threshold: 85, highS: 5, highBadS: 0, lowerS: 0, lowerBadS: 0, unclassifiedBadS: 5 });
     assert.match(data.headline, /^LAN gateway: 0 lost of \d+\. Internet: 1 incident, 2\d s impaired, longest 2\d s\. Router answered locally in 1\.$/, 'an undetermined first hop (no 10-minute baseline yet) is not quoted');
     assert.equal(data.incidents[0].checks, 'Router DNS 0/1, public DNS 1/1, HTTPS 1/1 (connect)');
     assert.deepEqual(data.probes.map((p) => p.name), ['LAN gateway', 'ISP first hop', '1.1.1.1', '8.8.8.8', 'Internet target 1']);
@@ -378,6 +387,9 @@ test('PDF requests with the opt-ins missing, 0, false, yes and 1: addresses neve
       const text = pdfText(res.body);
       assert.match(text, /Home internet report/, 'the text is readable');
       assert.match(text, /Internet target 1/);
+      assert.match(text, /WAN load and impairment/);
+      assert.match(text, /After high load/);
+      assert.match(text, /5 s of impairment/);
       assert.match(text.replace(/\s+/g, ' '), /HTTPS 1\/1 \(connect\)/);
       for (const address of [GATEWAY, FIRST_HOP, CUSTOM]) assert.ok(!text.includes(address), `PDF ${flag} leaks ${address}`);
       assert.equal(text.includes(EGRESS), flag === '1', `PDF ${flag}: the egress IP only with ip=1`);

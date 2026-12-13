@@ -11,3 +11,6 @@ __pycache__/
 .omc/
 .omx/
 .DS_Store
+
+# Operator-local router configuration and Net-SNMP credentials.
+wan-snmp/

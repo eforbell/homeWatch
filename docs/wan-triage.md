@@ -41,16 +41,15 @@ gaps or the recovery wait. Zero attempts means no sample, not success. A blank
 attempt count means unavailable (including old journal entries); no history is
 rewritten. Open incidents can change as replies arrive. For an outage exceeding the
 six-hour classifier look-back, counts can cover only the retained portion of the
-incident. In the PDF each ratio is
-failed/attempted. No resolver names, URLs, response bodies or error messages are added.
+incident. In the PDF each check ratio is failed/attempted. No resolver names, URLs, response bodies or error messages are added.
 
 ## Next independent signals
 
-The most useful addition would be timestamped **router WAN upload and download**
-near each incident, not the wired monitor's own interface totals. Compare with
+[Optional WAN load](wan-load.md) compares **router upload and download** with stalls
+using the router’s counters, not the monitoring computer’s interface totals. Compare with
 quiet periods and note background uploads. [SRM Traffic Control → Monitor](https://kb.synology.com/en-global/SRM/help/SRM/NetworkCenter/traffic_monitor)
 can show internet traffic and optionally retain statistics. Coarse averages may
 hide short bursts. If available, also record router CPU, WAN link resets, interface
-errors/discards and modem event times. No router credentials, polling or load tests
-are required by this feature. Note changes in Home Watch so you can compare before
+errors/discards and modem event times. The core ping and service checks
+work without SNMP or load tests. Note changes in Home Watch so you can compare before
 and after; use aggregate traffic rather than anyone's browsing history.

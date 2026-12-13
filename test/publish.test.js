@@ -189,9 +189,15 @@ test('restoring an older backup: the snapshot becomes live/, everything after it
   const archive = homeBaseBackup(dir);
   store.appendJournal({ event: 'note-like', id: 'after-watermark' });
   store.appendRaw({ type: 'clock_jump', wall: T0 + 450, deltaS: 5, reason: 'during_run' });
+  collector.record({ type: 'wan_load', from: T0 + 490, wall: T0 + 495, upMbps: 19, downMbps: 0, upPct: 95, downPct: 0 });
+  collector.record({ type: 'wan_load', from: T0 + 495, wall: T0 + 500, upMbps: 2, downMbps: 0, upPct: 10, downPct: 0 });
+  collector.record({ type: 'wan_load', from: T0 + 505, wall: T0 + 510, upMbps: 18, downMbps: 0, upPct: 90, downPct: 0 });
   advance(T0 + 1000, outage(T0 + 500, T0 + 520));
   await publisher.publish();
   await collector.stop();
+  const liveLoad = store.readMinutes(store.dayOf(T0)).find((m) => m.t === T0 + 480).load;
+  assert.equal(liveLoad.highS, 5);
+  assert.equal(liveLoad.unclassifiedBadS, 5);
   const before = store.readJournal().filter((e) => e.event === 'finalized').length;
   assert.equal(before, 2);
 
@@ -213,6 +219,8 @@ test('restoring an older backup: the snapshot becomes live/, everything after it
   assert.equal(finals.length, 2);
   assert.equal(finals.filter((e) => e.rebuilt).length, 1);
   assert.ok(finals.find((e) => e.rebuilt).incident.start >= watermark);
+  assert.equal(finals.find((e) => e.rebuilt).incident.wanLoad.during.upPct, 90);
+  assert.deepEqual(store.readMinutes(store.dayOf(T0)).find((m) => m.t === T0 + 480).load, liveLoad);
   assert.equal(journal.filter((e) => e.event === 'clip_job').length, 2);
   assert.equal(after.lastRestore().state, 'done');
   await store.flush();
@@ -328,5 +336,26 @@ test('a restore taken during a long outage never counts the outage twice', async
   const rebuiltOpens = journal.filter((e) => e.event === 'open' && e.rebuilt);
   for (const e of rebuiltOpens) assert.ok(e.incident.start >= clock.now - 5400 - 700 + 3600 - 1, `rebuilt incident at ${e.incident.start - T0}`);
   assert.ok(rebuilt.incidents <= 1, 'at most the part after the watermark, as its own incident');
+  await store.close();
+});
+
+test('truncating an open incident at a restore watermark retains only its lead-in', async () => {
+  const dir = tmp();
+  const opts = { dir, timezone: 'UTC', flushMs: 0, syncMs: 0 };
+  let store = createStore(opts);
+  const before = { upMbps: 17, downMbps: 2, upPct: 85, downPct: 2, knownS: 5 };
+  store.appendJournal({ event: 'open', id: 'truncated', at: T0 - 20, incident: {
+    type: 'internet', start: T0 - 30, end: T0 + 1, wanLoad: { before, during: { ...before, upMbps: 12 } },
+  } });
+  const publisher = createPublisher({ store, config: CONFIG, now: () => T0 });
+  await publisher.publish();
+  await store.close();
+  homeBaseRestore(dir, homeBaseBackup(dir));
+  store = createStore(opts);
+  const later = createPublisher({ store, config: CONFIG, now: () => T0 + 60 });
+  await later.restore(later.detect().snapshot, DEFAULT_SETTINGS);
+  const closed = store.readJournal().find((e) => e.event === 'closed_at_restore');
+  assert.equal(closed.incident.end, T0);
+  assert.deepEqual(closed.incident.wanLoad, { before, during: null });
   await store.close();
 });

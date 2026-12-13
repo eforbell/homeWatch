@@ -359,12 +359,15 @@ test('an incident open longer than the look-back keeps its id and start', () => 
   let i = 0;
   for (let now = 10; now <= 1000; now += 10) {
     while (i < records.length && records[i].sendWall < T0 + now) classifier.ingest(records[i++]);
+    if (now === 90) classifier.ingest({ type: 'wan_load', from: T0 + 85, wall: T0 + 90, upMbps: 18, upPct: 90, downMbps: 0, downPct: 0 });
     events.push(...classifier.evaluate(T0 + now).events);
   }
   assert.equal(events.filter((e) => e.event === 'open').length, 1);
   assert.equal(events.filter((e) => e.event === 'withdrawn').length, 0);
   const [open] = classifier.open();
   assert.ok(open.start < T0 + 101 && open.lookbackCapped);
+  assert.equal(open.wanLoad.before.upMbps, 18);
+  assert.equal(open.wanLoad.during, null);
 });
 
 test('a DNS incident spanning an Internet incident stays one incident: folded rounds still count for staleness', () => {

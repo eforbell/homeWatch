@@ -11,6 +11,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const { DEFAULT_SETTINGS } = require('./lib/classify');
+const { createWanLoad, POLL_S } = require('./lib/wan-load');
 const { createCollector } = require('./lib/collector');
 const { createCompactor } = require('./lib/compact');
 const { createDnsProbe, createWebProbe } = require('./lib/dns-web');
@@ -617,7 +618,8 @@ async function main() {
     else if (process.env.HOME_WATCH_LOG_RECORDS === '1') console.log(JSON.stringify(rec));
   });
 
-  api = createApi({ collector, tracker, store, probe, timezone });
+  const wan = createWanLoad({ dir: path.join(dir, 'wan-snmp'), record });
+  api = createApi({ collector, tracker, store, probe, timezone, wan });
   const state = { restoring: false };
   // Notes and settings: every write goes through the store's one queue and is published with a snapshot at once; a
   // settings change is also recorded in the raw context (for a later change-by-change rebuild).
@@ -832,6 +834,7 @@ async function main() {
     adoptLan(next);
     console.log(`[home-watch] LAN gateway found after start; probing ${activeLan.targets.map((t) => t.label).join(', ')}`);
   });
+  if (wan?.poll) every(POLL_S * 1000, 'the WAN counters', wan.poll)();
   every(10 * 1000, 'the DNS probe', () => dnsProbe.runRound());
   every(30 * 1000, 'the Web probe', () => webProbe.runRound());
   every(30 * 1000, 'checking the default route', () => firstHop.checkRoute());

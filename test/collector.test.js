@@ -90,7 +90,12 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
   let probe = fakeProbe();
   let collector = createCollector({ store, probe, config: CONFIG, now: () => clock.now, timers: noTimers });
   await collector.start();
+  collector.record({ type: 'wan_load', from: T0 + 85, wall: T0 + 90, upMbps: 16, downMbps: 0, upPct: 80, downPct: 0 });
+  collector.record({ type: 'wan_load', from: T0 + 90, wall: T0 + 95, upMbps: 1, downMbps: 2, upPct: 5, downPct: 1 });
+  collector.record({ type: 'wan_load', from: T0 + 100, wall: T0 + 105, upMbps: 18, downMbps: 0, upPct: 90, downPct: 0 });
   drive(collector, probe, ledger({ to: 150, lost }), clock, T0 + 150);
+  const liveLoad = require('../lib/wan-load').minuteExposure(collector.latest(), T0 + 60);
+  assert.equal(liveLoad.lowerS, 5);
   await store.writeHeartbeat(T0 + 150);
   await store.flush();
   // Crash: no collector.stop() (no final evaluation, no heartbeat); the files are only released. A torn line is
@@ -111,6 +116,9 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
   const journal = store.readJournal();
   const restarted = journal.find((e) => e.event === 'closed_at_restart');
   assert.ok(restarted);
+  assert.equal(journal.find((e) => e.event === 'open').incident.wanLoad.during.upPct, 90);
+  assert.equal(restarted.incident.wanLoad.before.upPct, 80);
+  assert.equal(restarted.incident.wanLoad.during, null, 'the heartbeat changed the range');
   assert.equal(restarted.at, T0 + 150);
   assert.equal(restarted.incident.closedAt, T0 + 150);
   assert.equal(restarted.incident.end, T0 + 150, 'still impaired at the heartbeat');
@@ -121,6 +129,7 @@ test('after a crash: the open incident is closed at the last heartbeat, the gap 
   // Minutes owed from before the crash were written on recovery, and none from the gap.
   const ts = store.readMinutes(store.dayOf(T0)).map((m) => m.t);
   assert.ok(ts.includes(T0 + 60));
+  assert.deepEqual(store.readMinutes(store.dayOf(T0)).find((m) => m.t === T0 + 60).load, liveLoad);
   assert.ok(!ts.some((t) => t >= T0 + 180 && t < T0 + 360), 'nothing was measured in the gap');
   assert.deepEqual(ts, [...new Set(ts)].sort((a, b) => a - b));
 });
